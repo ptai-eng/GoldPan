@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/goldpan-hero-banner.png" alt="GoldPan AI v3.3 — Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR & Local Hybrid RAG Workspace" width="100%"/>
+  <img src="assets/goldpan-hero-banner.png" alt="GoldPan v3.3: Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR and Local Hybrid RAG Workspace" width="100%"/>
   <br/>
   <br/>
 
@@ -15,62 +15,58 @@
   </p>
 
   <p>
-    <a href="#-why-goldpan-ai-v33">Why GoldPan v3.3</a> •
-    <a href="#-four-core-pillars-of-goldpan-v33">Four Core Pillars</a> •
-    <a href="#-goldpan-bench-empirical-evaluation-triple-track">Benchmarks</a> •
-    <a href="#-cli--model-context-protocol-mcp-server">CLI & MCP Server</a> •
-    <a href="#-fastapi-rest-api-reference">REST API</a> •
-    <a href="#-workspace-tour">Workspace Tour</a> •
-    <a href="#-quick-start">Quick Start</a> •
-    <a href="#-release-evolution-v10--v330-lts">Release Evolution</a>
+    <a href="#why-goldpan">Why GoldPan</a> •
+    <a href="#core-components">Core components</a> •
+    <a href="#benchmarks">Benchmarks</a> •
+    <a href="#cli-and-mcp-server">CLI & MCP server</a> •
+    <a href="#fastapi-rest-api">REST API</a> •
+    <a href="#workspace-tour">Workspace tour</a> •
+    <a href="#quick-start">Quick start</a> •
+    <a href="#release-history">Release history</a>
   </p>
 </div>
 
----
+## Why GoldPan
 
-## ⚡ Why GoldPan AI v3.3?
+Most RAG pipelines and coding agents fail during ingestion, before embedding or reasoning starts. Scanned legal and commercial PDFs arrive with no selectable text, or as skewed phone photos covered in shadows. Vietnamese official gazettes, labor codes, and older archives still use legacy TCVN3 (ABC) and VNI-Windows encodings that break tokenizers, while standard retrieval misses unaccented queries. Web scrapes drag in 60%+ boilerplate, ads, and navigation clutter alongside indirect prompt injections (`OWASP LLM01`) hidden in DOM nodes, invisible fonts, zero-width characters, or comments. Codebases carry a similar risk: when Claude Code, Cursor, Copilot, Antigravity, or Repomix ingest third-party repositories, attackers can slip in Trojan Source Unicode Bidi overrides (`U+202E`), ASCII smuggling via Unicode Tags (`U+E0000` to `U+E007F`), stray zero-width characters, or Markdown image exfiltration beacons.
 
-Modern RAG pipelines and autonomous AI developer agents fail before embedding or reasoning even begins:
-- **Scanned and messy documents:** Scanned legal/commercial PDFs arrive without selectable text, or in distorted phone captures with shadows and skewed angles.
-- **Legacy Vietnamese encodings:** Official gazettes, labor codes, and historical archives are locked in legacy **TCVN3 (ABC)** or **VNI-Windows** encodings that corrupt tokenizers, while standard RAG fails on unaccented search queries.
-- **Web scraping noise & prompt injection:** Web pages carry 60%+ boilerplate, ads, and navigation noise, along with dangerous **Indirect Prompt Injection (`OWASP LLM01`)** payloads hidden inside DOM elements, invisible fonts, zero-width steganography, or malicious comments.
-- **Codebase context contamination:** When AI coding assistants (Claude Code, Cursor, Copilot, Antigravity) ingest third-party repositories or bundle contexts via packaging tools like Repomix, attackers can hijack agent reasoning through **Trojan Source Unicode Bidi overrides (`U+202E`)**, **ASCII smuggling via Unicode Tags (`U+E0000`–`U+E007F`)**, **stray zero-width characters**, or **Markdown image exfiltration beacons**.
+GoldPan v3.3 runs locally to clean, scan, OCR, and index untrusted files, web pages, and source repositories before an LLM sees them. It bundles four components: a Tier-1/Tier-2 document and repo context firewall (`goldpan scan`), a hybrid RAG store built on `intfloat/multilingual-e5-small` ONNX embeddings and persistent SQLite FTS5, an offline Vietnamese OCR pipeline, and hardware-aware ONNX acceleration verified on Ubuntu, Windows, and macOS via `goldpan bench --ci-gate`. You can use it through the `goldpan` CLI, a 9-tool MCP server (`goldpan-mcp`), a FastAPI backend, or the Next.js workspace.
 
-**GoldPan AI v3.3** is an enterprise-grade, privacy-first multimodal data refinery, **Tier-1/Tier-2 Agent & Repo Context Firewall**, **Offline Vietnamese OCR Engine**, **Multilingual E5 ONNX + SQLite FTS5 Hybrid RAG Workspace**, and **Model Context Protocol (MCP) server** engineered to **sift pure signal ("gold") from untrusted inputs**:
-
-1. **Tier-1, Tier-2 & Repo Context Firewall (`goldpan scan`):** Defends downstream LLMs against prompt injection across static HTML/CSS, **Playwright Tier-2 Computed-Style DOM** (`window.getComputedStyle(el)`), PDF attributes, DOCX vanished runs (`<w:vanish/>`), and **entire source code repositories** (`goldpan scan`). Line-exact findings, zero-width emoji whitelisting (`👨‍👩‍👧‍👦`, `🧑‍💻`), SARIF 2.1.0 export, code profile awareness (`profile="code"` vs `profile="text"`), and direct synergy with packaging tools like Repomix (`goldpan scan . --list-clean | repomix --include -`).
-2. **Multilingual & Vietnamese Hybrid RAG Core:** Pairs local **`intfloat/multilingual-e5-small` (384-dim ONNX)** with automatic `"query: "` / `"passage: "` prefixing and a **persistent SQLite FTS5 (`goldpan_fts.db`)** lexical index (`bm25()` with `đ/Đ -> d` diacritic folding, compound bigrams, and atomic chunk deletion), automatic **TCVN3 (ABC) & VNI-Windows -> Unicode NFC** conversion, and a **Hierarchical Breadcrumb Chunker** (`Phần > Chương > Mục > Điều > Khoản`).
-3. **Offline Vietnamese OCR & 2D Integral-Image Sauvola Binarization:** Automatically detects scanned PDFs (`< 30` chars/page via `pdfplumber`), rasterizes pages via `pypdfium2`, applies $\mathcal{O}(1)$ **2D Integral-Image Sauvola Local Adaptive Thresholding** to recover crisp text under uneven shadow/lighting gradients, and executes a multi-tier offline OCR fallback chain (`RapidOCR ONNX -> Tesseract vie -> VietOCR -> Builtin Glyph`).
-4. **3-Tier Hardware Acceleration & Reproducible `GoldPan Bench` CI Gate:** Hardware-aware ONNX provider routing (`CPUExecutionProvider` INT8, `DmlExecutionProvider` FP32 on AMD Radeon RX 6600 / DirectML, `CoreMLExecutionProvider` on Apple Silicon, `OpenVINOExecutionProvider` on Intel) verified across **Ubuntu, Windows, and macOS** via `goldpan bench --ci-gate` with **95% Wilson Score Confidence Intervals** across Triple-Tracks.
-
----
-
-## 🏛️ Four Core Pillars of GoldPan v3.3
+## Core components
 
 <div align="center">
   <img src="assets/goldpan-architecture.png" alt="GoldPan AI System Architecture" width="100%"/>
 </div>
 
-### 1. Tier-1, Tier-2 & Repo Context Firewall (`backend/goldpan/firewall/` & `backend/goldpan/scan/`)
-- **Tier-1 Static & Binary Steganographic Stripping (`context_firewall.py`):** Parses inline styles and `<style>` blocks (`.class`, `#id`, `[attr]`, CSS variables `color: var(--x); background: var(--x)`) to strip hidden DOM nodes *before* Trafilatura text extraction; filters `<1pt`/white PDF characters and DOCX `<w:vanish/>` runs; removes Unicode Tag (`U+E0000`–`U+E007F`) and Bidi/Zero-Width characters; neutralizes `<|im_start|>`/`[INST]` delimiters; and blocks Markdown image exfiltration beacons.
-- **Tier-2 Playwright Computed-Style DOM Firewall (`web_extractor.py`):** Evaluates rendered DOM nodes via `window.getComputedStyle(el)` and `el.getBoundingClientRect()` in headless Chromium/Chrome/Edge to catch stealth payloads hidden via external CSS bundles, zero-opacity layers, `fg === bg` color camouflage, or off-screen transforms (`translate(-9999px)`).
-- **Repo Context Firewall (`goldpan scan` & `backend/goldpan/scan/`):** Recursively inspects codebases with `.gitignore` awareness (via `pathspec`), line/column-exact finding telemetry, and zero-width emoji whitelisting (e.g. `👨‍👩‍👧‍👦`, `🧑‍💻`). Operates in `profile="code"` (respecting fenced/inline code syntax) or `profile="text"`, producing SARIF 2.1.0 output for GitHub Code Scanning and providing seamless integration with packaging tools like Repomix (`goldpan scan . --list-clean | repomix --include -`).
-- **Context-Aware Semantic Risk Scoring & MCP Data Spotlighting:** Flags imperative override payloads (`risk_score` `0.0–1.0`, `signals`) in English and Vietnamese while distinguishing academic security documentation (Hard Negatives). Supports `<untrusted_document_content source="..." firewall_mode="..." risk_score="...">` wrapping and `_meta.provenance.firewall` telemetry. See [`THREAT_MODEL.md`](THREAT_MODEL.md).
+### 1. Tier-1, Tier-2, and repo context firewall (`backend/goldpan/firewall/` & `backend/goldpan/scan/`)
 
-### 2. Multilingual & Vietnamese Hybrid RAG Engine (`backend/goldpan/kb/`)
-- **Multilingual E5 ONNX (`onnx_embedder.py`):** Enforces the asymmetric E5 contract (`passage: ...` on indexing, `query: ...` on search) with L2 normalization in isolated collection `goldpan_kb_e5_v3` (plus optional cross-collection Reciprocal Rank Fusion with `Gemini 768d` Matryoshka embeddings).
-- **Persistent SQLite FTS5 (`fts_index.py`):** Eliminates $\mathcal{O}(N)$ in-memory corpus rebuilds by persisting `text_nfc` and `text_folded` in `chroma_data/goldpan_fts.db` (`WAL` mode), fusing FTS5 `bm25()` with dense vectors via Reciprocal Rank Fusion (`RRF, k=60`), and atomically purging FTS5 records upon document deletion.
-- **Legacy Vietnamese Encoding Decoder (`vn_encoding.py`):** Detects and converts **VNI-Windows**, **TCVN3 (ABC)**, and decomposed **Unicode NFD** into composed **Unicode NFC** at the token level without corrupting English/French prose.
-- **Hierarchical Breadcrumb Chunker (`chunker.py`):** Tracks both Markdown (`# H1 > ## H2 > ### H3`) and Vietnamese statutory structure (`Phần > Chương > Mục > Điều > Khoản`), prepending `[Ngữ cảnh: ...]` to every chunk and extracting `so_hieu`, `ngay_ban_hanh`, and `loai_van_ban`.
+`context_firewall.py` handles static HTML and binary files before text extraction. Inline styles and `<style>` blocks (`.class`, `#id`, `[attr]`, and CSS variables like `color: var(--x); background: var(--x)`) are parsed first so hidden DOM nodes are dropped before Trafilatura runs. On binary formats, the filter removes `<1pt` or white PDF text and DOCX `<w:vanish/>` runs, then strips Unicode Tags (`U+E0000` to `U+E007F`), Bidi overrides, and stray zero-width characters, neutralizes `<|im_start|>` and `[INST]` delimiters, and blocks Markdown image exfiltration beacons.
 
-### 3. Offline Vietnamese OCR & 2D Integral-Image Sauvola Binarization (`backend/goldpan/ocr/`)
-- **Automatic Scanned PDF Detection (`pdf_scanner.py`):** Inspects character density per page (`< 30` chars/page threshold) and rasterizes scanned pages at `200 DPI` via `pypdfium2` with strict context-manager file-handle cleanup.
-- **2D Integral-Image Sauvola Adaptive Thresholding (`image_preprocess.py`):** Computes local mean $\mu(x,y)$ and standard deviation $\sigma(x,y)$ over a $W \times W$ neighborhood in $\mathcal{O}(1)$ time per pixel using summed-area tables:
-  $$T(x, y) = \mu(x, y) \cdot \left[1 + k \cdot \left(\frac{\sigma(x, y)}{R} - 1\right)\right]$$
-  Followed by projection-profile deskew (`-5°` to `+5°`) to maximize OCR character accuracy on shadowed phone scans.
-- **Multi-Backend Offline Chain (`engine.py`):** Cascades through `RapidOCR (ONNX)` $\rightarrow$ `pytesseract (vie+eng)` $\rightarrow$ `VietOCR` $\rightarrow$ deterministic `builtin_glyph` fallback, exposing OCR confidence and backend telemetry across CLI (`goldpan ocr`), MCP (`goldpan_ocr`), and REST (`/api/ocr`, `/api/extract/file`).
+For pages that hide text through external stylesheets, `web_extractor.py` runs Tier-2 inspection in headless Chromium, Chrome, or Edge via Playwright. Checking `window.getComputedStyle(el)` and `el.getBoundingClientRect()` catches zero-opacity layers, matching foreground and background colors (`fg === bg`), and off-screen transforms such as `translate(-9999px)`.
 
-### 4. 3-Tier Hardware-Aware ONNX Acceleration (`goldpan doctor`)
+Repository scanning (`goldpan scan` in `backend/goldpan/scan/`) walks source trees while honoring `.gitignore` rules via `pathspec`. Each finding includes exact line and column numbers, and valid zero-width emoji sequences (`👨‍👩‍👧‍👦`, `🧑‍💻`) are whitelisted. You can switch between `profile="code"` (aware of fenced and inline code syntax) and `profile="text"`, export SARIF 2.1.0 for GitHub Code Scanning, or pipe clean file lists directly into Repomix (`goldpan scan . --list-clean | repomix --include -`).
+
+Both document and repo scans score English and Vietnamese imperative override payloads (`risk_score` from `0.0` to `1.0`, along with matched `signals`) while treating security documentation as benign hard negatives. Clean output can be wrapped in `<untrusted_document_content source="..." firewall_mode="..." risk_score="...">` tags with `_meta.provenance.firewall` metadata attached. See [`THREAT_MODEL.md`](THREAT_MODEL.md) for the full threat model.
+
+### 2. Multilingual and Vietnamese hybrid RAG (`backend/goldpan/kb/`)
+
+`onnx_embedder.py` runs local `intfloat/multilingual-e5-small` (384-dim ONNX) with L2 normalization and automatic `"passage: "` (index) and `"query: "` (search) prefixes inside an isolated `goldpan_kb_e5_v3` collection. Optional cross-collection Reciprocal Rank Fusion with `Gemini 768d` Matryoshka embeddings is also supported.
+
+In `fts_index.py`, SQLite FTS5 persists `text_nfc` and `text_folded` in `chroma_data/goldpan_fts.db` (`WAL` mode) instead of rebuilding an in-memory corpus in $\mathcal{O}(N)$ time. Search fuses FTS5 `bm25()` (with `đ/Đ -> d` diacritic folding and compound bigrams) with dense vector scores via Reciprocal Rank Fusion (`RRF, k=60`), and document deletion purges FTS5 rows atomically.
+
+`vn_encoding.py` detects VNI-Windows, TCVN3 (ABC), and decomposed Unicode NFD at the token level and normalizes them to composed Unicode NFC without corrupting English or French prose. From there, `chunker.py` tracks Markdown headings (`# H1 > ## H2 > ### H3`) and Vietnamese statutory hierarchy (`Phần > Chương > Mục > Điều > Khoản`), prepends `[Ngữ cảnh: ...]` to every chunk, and extracts `so_hieu`, `ngay_ban_hanh`, and `loai_van_ban` metadata.
+
+### 3. Offline Vietnamese OCR and Sauvola binarization (`backend/goldpan/ocr/`)
+
+`pdf_scanner.py` checks page character density with `pdfplumber`, flags pages below `30` chars/page as scanned, and rasterizes them at `200 DPI` via `pypdfium2` with context-manager file-handle cleanup. Before OCR runs, `image_preprocess.py` computes local mean $\mu(x,y)$ and standard deviation $\sigma(x,y)$ over a $W \times W$ window in $\mathcal{O}(1)$ time per pixel using 2D integral images (summed-area tables):
+
+$$T(x, y) = \mu(x, y) \cdot \left[1 + k \cdot \left(\frac{\sigma(x, y)}{R} - 1\right)\right]$$
+
+A projection-profile deskew pass (`-5°` to `+5°`) then straightens tilted phone captures under uneven shadows.
+
+`engine.py` walks an offline fallback chain (`RapidOCR (ONNX)` $\rightarrow$ `pytesseract (vie+eng)` $\rightarrow$ `VietOCR` $\rightarrow$ deterministic `builtin_glyph`). OCR confidence and active backend details are returned across the CLI (`goldpan ocr`), MCP (`goldpan_ocr`), and REST (`/api/ocr`, `/api/extract/file`).
+
+### 4. Hardware-aware ONNX acceleration (`goldpan doctor`)
 
 | Tier | Target Hardware | Package / Extra | ONNX Provider & Config | Verification Status |
 | :--- | :--- | :--- | :--- | :--- |
@@ -79,13 +75,11 @@ Modern RAG pipelines and autonomous AI developer agents fail before embedding or
 | **Tier 2 (Apple & Intel)** | **Apple Silicon (M1/M2/M3/M4)** & **Intel Core Ultra / Xeon** | `goldpan[coreml]` / `goldpan[openvino]` | `CoreMLExecutionProvider` (`FP16`) / `OpenVINOExecutionProvider` (`FP16`, `batch_size=16`) | **CI-Verified** (`macos-latest` ARM64 & Provider Selection Suite) |
 | **Tier 3 (NVIDIA CUDA)** | NVIDIA CUDA Data Center / Workstation GPUs | `pip install "goldpan[cuda]"` | `CUDAExecutionProvider` (`FP16`, `batch_size=32`) with automatic CPU fallback | **Supported** |
 
----
+## Benchmarks
 
-## 📊 `GoldPan Bench` Empirical Evaluation (Triple-Track)
+Run `goldpan bench --ci-gate` to reproduce the `GoldPan Bench` triple-track suite locally. Dataset SHA-256 hashes are checked automatically before each run; full logs and breakdowns are in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
 
-Reproduce at any time with `goldpan bench --ci-gate` (dataset SHA-256 hashes verified automatically; see [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md)):
-
-### Track B: Multilingual & Vietnamese Hybrid Retrieval (`16` Held-Out Queries across `4` Categories)
+### Track B: Multilingual and Vietnamese hybrid retrieval (`16` held-out queries across `4` categories)
 
 | System | Recall@1 (95% Wilson CI) | Recall@3 (95% Wilson CI) | MRR@5 | Avg Latency |
 | :--- | :---: | :---: | :---: | :---: |
@@ -93,10 +87,10 @@ Reproduce at any time with `goldpan bench --ci-gate` (dataset SHA-256 hashes ver
 | **v2.1 (MiniLM-L6 + In-Memory BM25 RRF)** | `68.8%` (`[44.4%, 85.8%]`) | `81.2%` (`[57.0%, 93.4%]`) | `0.7417` | `3.80 ms` |
 | **v3.0+ (E5-small ONNX + SQLite FTS5 + Breadcrumb + VNI/TCVN3)** | **`87.5%`** (`[64.0%, 96.5%]`) | **`93.8%`** (`[71.7%, 98.9%]`) | **`0.8958`** | `6.00 ms` |
 
-- **`vi_accented` / `vi_unaccented` / `vi_paraphrase`:** `100.0%` Recall@1 & Recall@3 (`MRR@5 = 1.0000`), including legacy VNI-Windows (`Boä Luaät Lao Ñoäng`) and TCVN3 (`Thông tư 80/2021/TT-BTC`) documents.
-- **`cross_lingual_en_vi`:** `75.0%` Recall@3 (`[30.1%, 95.4%]` 95% Wilson CI).
+- `vi_accented` / `vi_unaccented` / `vi_paraphrase`: `100.0%` Recall@1 and Recall@3 (`MRR@5 = 1.0000`), including legacy VNI-Windows (`Boä Luaät Lao Ñoäng`) and TCVN3 (`Thông tư 80/2021/TT-BTC`) documents.
+- `cross_lingual_en_vi`: `75.0%` Recall@3 (`[30.1%, 95.4%]` 95% Wilson CI).
 
-### Track A: Agent Context Firewall (`13` Multi-Vector Attacks + `4` Benign Hard Negatives)
+### Track A: Agent context firewall (`13` multi-vector attacks + `4` benign hard negatives)
 
 | Metric | Score | 95% Wilson Confidence Interval | Target Gate |
 | :--- | :---: | :---: | :---: |
@@ -106,7 +100,7 @@ Reproduce at any time with `goldpan bench --ci-gate` (dataset SHA-256 hashes ver
 | **Benign Content Preservation Rate** | **`100.0%`** | — | `100.0%` |
 | **Firewall Overhead Latency** | **`0.21 ms/doc`** | — | `< 25.0 ms/doc` |
 
-### Track C: Repo Context Firewall (`12` Codebase Attacks + `8` Benign Code/Doc Hard Negatives)
+### Track C: Repo context firewall (`12` codebase attacks + `8` benign code/doc hard negatives)
 
 | Metric | Score | 95% Wilson Confidence Interval | Target Gate |
 | :--- | :---: | :---: | :---: |
@@ -114,11 +108,9 @@ Reproduce at any time with `goldpan bench --ci-gate` (dataset SHA-256 hashes ver
 | **Hard-Negative False Positive Rate (FPR)** | **`0.0%`** | `[0.0%, 32.4%]` | `<= 0.0%` (0% ideal) |
 | **Firewall Scan Latency** | **`1.77 ms/file`** | — | `< 10.0 ms/file` |
 
----
+## CLI and MCP server
 
-## 🧰 CLI & Model Context Protocol (MCP) Server
-
-### 1. Command-Line Interface (`goldpan`)
+### 1. Command-line interface (`goldpan`)
 
 ```powershell
 # Install GoldPan v3.3 (add [directml] on Windows DX12 GPUs, [ocr] for RapidOCR + pypdfium2, or [all])
@@ -166,9 +158,9 @@ goldpan audit
 goldpan bench --ci-gate --output-md BENCHMARK_REPORT.md
 ```
 
-### 2. MCP Server (`goldpan-mcp`) for AI Coding Agents
+### 2. MCP server (`goldpan-mcp`)
 
-Register `goldpan-mcp` in **Claude Desktop**, **Claude Code**, **Cursor**, or **Antigravity**:
+Register `goldpan-mcp` in Claude Desktop, Claude Code, Cursor, or Antigravity:
 
 ```json
 {
@@ -196,11 +188,9 @@ Register `goldpan-mcp` in **Claude Desktop**, **Claude Code**, **Cursor**, or **
 | `goldpan_kb_list` | *(none)* | Lists all indexed documents, titles, sources, and chunk counts. |
 | `goldpan_kb_delete` | `document_id` | Atomically deletes a document's vectors, SQLite FTS5 BM25 entries, and physical `KB/*.md` file. |
 
----
+## FastAPI REST API
 
-## 🌐 FastAPI REST API Reference
-
-GoldPan serves an enterprise FastAPI backend on port `8000`:
+The FastAPI backend listens on port `8000`:
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
@@ -215,21 +205,17 @@ GoldPan serves an enterprise FastAPI backend on port `8000`:
 | `GET` | `/api/doctor` | Returns hardware execution provider, ONNX warmup latency, and collection stats. |
 | `GET` | `/api/audit` | Audits all indexed Knowledge Base chunks for prompt injection signatures. |
 
----
+## Workspace tour
 
-## 🖥️ Workspace Tour
+The web UI uses Next.js 16, React 19, Tailwind CSS v4, and Framer Motion with a dark stone-and-gold palette (`#0C0A09` / `#FACC15`), live firewall status badges, and offline OCR controls.
 
-Built with **Next.js 16**, **React 19**, **Tailwind CSS v4**, and **Framer Motion** in a high-contrast **Dark Stone & Gold (`#0C0A09` / `#FACC15`)** theme with live **Agent Context Firewall** badges and **Offline Vietnamese OCR** controls.
-
-### 1. Data Cleansing & Context Firewall Extractor (`assets/workspace-extractor.png`)
+### 1. Extractor and context firewall (`assets/workspace-extractor.png`)
 ![GoldPan v3.3 Extractor Engine & Context Firewall](assets/workspace-extractor.png)
 
-### 2. Local Hybrid RAG Knowledge Base (`assets/workspace-rag-chat.png`)
+### 2. Local hybrid RAG knowledge base (`assets/workspace-rag-chat.png`)
 ![GoldPan v3.3 Hybrid RAG Knowledge Base Chat](assets/workspace-rag-chat.png)
 
----
-
-## 🚀 Quick Start
+## Quick start
 
 ```powershell
 git clone https://github.com/ptai-eng/GoldPan.git
@@ -248,7 +234,7 @@ pip install -e ".[dev,ocr,directml]"
 .\venv\Scripts\python.exe -m pytest backend/tests/ -v
 ```
 
-To launch the full interactive workspace (`FastAPI` on `:8000` + `Next.js 16` on `:3000`):
+To run the full interactive workspace (`FastAPI` on `:8000` and `Next.js 16` on `:3000`):
 
 ```powershell
 # Terminal 1 — FastAPI Backend
@@ -260,20 +246,17 @@ npm install
 npm run dev
 ```
 
----
+## Release history
 
-## 🏁 Release Evolution (`v1.0` $\rightarrow$ `v3.3.0` LTS)
+- `v1.0`: Initial multimodal extraction pipeline (`MarkItDown`, `Trafilatura`, `LiteParse`), heuristic boilerplate filtering, and ChromaDB vector storage.
+- `v2.0` / `v2.1.1`: Added the JSON-RPC 2.0 MCP server (`goldpan-mcp`), Typer CLI (`goldpan`), dual-mode embeddings (`Local ONNX 384d` and `Gemini 768d` MRL), and Reciprocal Rank Fusion (`RRF`).
+- `v3.0.0`: Upgraded dense retrieval to `intfloat/multilingual-e5-small` (`query:` / `passage:`), added persistent SQLite FTS5 (`WAL` mode with Vietnamese diacritic folding), `TCVN3`/`VNI-Windows` decoding, `HierarchicalBreadcrumbChunker`, Tier-1 `AgentContextFirewall`, 3-tier GPU diagnostics (`goldpan doctor`), and `GoldPan Bench` (`--ci-gate`).
+- `v3.1.0`: Added `goldpan.ocr` (`is_scanned_pdf`, 2D integral-image Sauvola adaptive binarization, and the `RapidOCR`/`Tesseract`/`VietOCR` fallback chain), the `goldpan_ocr` MCP tool, and Tier-2 `CoreMLExecutionProvider` (Apple Silicon) and `OpenVINOExecutionProvider` (Intel) support.
+- `v3.2.0` (LTS): Added headless Playwright `window.getComputedStyle(el)` and `<style>` AST DOM sanitization, atomic FTS5 chunk deletion, a Next.js 16 Playwright E2E suite, GitHub contributor templates, and passing CI across `ubuntu-latest`, `windows-latest`, and `macos-latest`.
+- `v3.3.0` (current): Added the repo context firewall (`goldpan scan`, `CodeScanner`, and `RepoWalker` with `.gitignore` support via `pathspec`), line- and column-exact findings, zero-width emoji whitelisting (`👨‍👩‍👧‍👦`, `🧑‍💻`), non-destructive sanitization (`--out-dir`), SARIF 2.1.0 output for GitHub Code Scanning, the 9th MCP tool (`goldpan_scan_repo`), Repomix integration (`--list-clean`), and the Track C benchmark gate (TPR 100%, FPR 0%).
 
-- **`v1.0` — Foundation:** Multimodal extraction pipeline (`MarkItDown`, `Trafilatura`, `LiteParse`), heuristic boilerplate filtering, and ChromaDB vector storage.
-- **`v2.0` & `v2.1.1` — Hybrid RAG & MCP Server:** Added JSON-RPC 2.0 MCP Server (`goldpan-mcp`), Typer CLI (`goldpan`), Dual-Mode Embeddings (`Local ONNX 384d` + `Gemini 768d` MRL), and Reciprocal Rank Fusion (`RRF`).
-- **`v3.0.0` — Multilingual E5, SQLite FTS5 & Agent Context Firewall:** Upgraded dense retrieval to `intfloat/multilingual-e5-small` (`query:` / `passage:`), persistent SQLite FTS5 (`WAL` mode + Vietnamese diacritic folding), `TCVN3`/`VNI-Windows` decoding, `HierarchicalBreadcrumbChunker`, Tier-1 `AgentContextFirewall`, 3-Tier GPU Diagnostics (`goldpan doctor`), and `GoldPan Bench` (`--ci-gate`).
-- **`v3.1.0` — Offline Vietnamese OCR & Tier-2 Silicon Acceleration:** Added `goldpan.ocr` (`is_scanned_pdf`, 2D Integral-Image Sauvola Adaptive Binarization, `RapidOCR`/`Tesseract`/`VietOCR` fallback chain), `goldpan_ocr` MCP tool, and Tier-2 `CoreMLExecutionProvider` (Apple Silicon) + `OpenVINOExecutionProvider` (Intel) support.
-- **`v3.2.0` (Production LTS) — Playwright Tier-2 DOM Firewall & Cross-Platform CI:** Added headless Playwright `window.getComputedStyle(el)` + `<style>` AST DOM sanitization, atomic FTS5 chunk deletion, Next.js 16 Playwright E2E suite, GitHub contributor templates, and 100% green CI across `ubuntu-latest`, `windows-latest`, and `macos-latest`.
-- **`v3.3.0` (Current Release) — Repo Context Firewall (`goldpan scan`), SARIF 2.1.0 & Triple-Track Benchmark:** Added codebase prompt injection scanning (`CodeScanner`, `RepoWalker` with `.gitignore` via `pathspec`), line/column-exact finding telemetry, zero-width emoji whitelisting (`👨‍👩‍👧‍👦`, `🧑‍💻`), non-destructive sanitization (`--out-dir`), SARIF 2.1.0 output for GitHub Code Scanning, 9th MCP tool `goldpan_scan_repo`, Repomix integration (`--list-clean`), and Track C Benchmark gate (TPR 100%, FPR 0%).
-- **Future Horizons (`v4.0` Exploration Ideas):** Optional local Whisper ONNX audio transcription (`goldpan[asr]`), entity-linked GraphRAG over statutory cross-references, and containerized Docker Compose deployment profiles.
+Ideas under consideration for `v4.0`: optional local Whisper ONNX audio transcription (`goldpan[asr]`), entity-linked GraphRAG over statutory cross-references, and Docker Compose deployment profiles.
 
----
-
-## 📜 License
+## License
 
 Released under the [MIT License](LICENSE).
