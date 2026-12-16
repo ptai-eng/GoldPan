@@ -1,11 +1,36 @@
-name: GoldPan AI v3.3 CI & Benchmark Gate
+name: GoldPan AI CI & Benchmark Gate
 
 on:
   push:
     branches: ["main"]
     tags: ["v*"]
+    paths-ignore:
+      - "README.md"
+      - "ROADMAP.md"
+      - "THREAT_MODEL.md"
+      - "BENCHMARK_REPORT.md"
+      - "frontend/README.md"
+      - "LICENSE"
+      - "docs/**"
+      - "assets/**"
+      - "screenshot*.png"
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - "README.md"
+      - "ROADMAP.md"
+      - "THREAT_MODEL.md"
+      - "BENCHMARK_REPORT.md"
+      - "frontend/README.md"
+      - "LICENSE"
+      - "docs/**"
+      - "assets/**"
+      - "screenshot*.png"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   test-and-bench:
@@ -18,10 +43,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
@@ -46,7 +71,7 @@ jobs:
           python -m goldpan.cli bench --ci-gate --output-md BENCHMARK_REPORT.md --output-json benchmark_results.json
 
       - name: Upload Benchmark Report Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: goldpan-bench-report-${{ matrix.os }}
           path: |
