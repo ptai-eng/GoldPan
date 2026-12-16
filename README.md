@@ -1,11 +1,11 @@
 <div align="center">
-  <img src="assets/goldpan-hero-banner.png" alt="GoldPan v3.3: Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR and Local Hybrid RAG Workspace" width="100%"/>
+  <img src="assets/goldpan-hero-banner.png" alt="GoldPan: Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR and Local Hybrid RAG Workspace" width="100%"/>
   <br/>
   <br/>
 
   <p>
     <a href="https://github.com/ptai-eng/GoldPan/actions"><img src="https://img.shields.io/github/actions/workflow/status/ptai-eng/GoldPan/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI_%26_Bench_Gate" alt="CI & Benchmark Gate"/></a>
-    <a href="https://github.com/ptai-eng/GoldPan/releases/tag/v3.3.0"><img src="https://img.shields.io/badge/Release-v3.3.0_LTS-FACC15?style=for-the-badge&logoColor=black" alt="Release v3.3.0"/></a>
+    <a href="https://github.com/ptai-eng/GoldPan/releases/latest"><img src="https://img.shields.io/github/v/release/ptai-eng/GoldPan?style=for-the-badge&color=FACC15&logoColor=black&label=Release" alt="Latest Release"/></a>
     <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+"/></a>
     <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/FastAPI-0.115+-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI"/></a>
     <a href="https://nextjs.org/"><img src="https://img.shields.io/badge/Next.js-16-000000?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js 16"/></a>
@@ -210,10 +210,10 @@ The FastAPI backend listens on port `8000`:
 The web UI uses Next.js 16, React 19, Tailwind CSS v4, and Framer Motion with a dark stone-and-gold palette (`#0C0A09` / `#FACC15`), live firewall status badges, and offline OCR controls.
 
 ### 1. Extractor and context firewall (`assets/workspace-extractor.png`)
-![GoldPan v3.3 Extractor Engine & Context Firewall](assets/workspace-extractor.png)
+![GoldPan Extractor Engine & Context Firewall](assets/workspace-extractor.png)
 
 ### 2. Local hybrid RAG knowledge base (`assets/workspace-rag-chat.png`)
-![GoldPan v3.3 Hybrid RAG Knowledge Base Chat](assets/workspace-rag-chat.png)
+![GoldPan Hybrid RAG Knowledge Base Chat](assets/workspace-rag-chat.png)
 
 ## Quick start
 
