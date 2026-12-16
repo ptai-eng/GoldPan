@@ -4,8 +4,6 @@
   <br/>
 
   <p>
-    <a href="https://github.com/ptai-eng/GoldPan/actions"><img src="https://img.shields.io/github/actions/workflow/status/ptai-eng/GoldPan/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI_%26_Bench_Gate" alt="CI & Benchmark Gate"/></a>
-    <a href="https://github.com/ptai-eng/GoldPan/releases/latest"><img src="https://img.shields.io/github/v/release/ptai-eng/GoldPan?style=for-the-badge&color=FACC15&logoColor=black&label=Release" alt="Latest Release"/></a>
     <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+"/></a>
     <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/FastAPI-0.115+-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI"/></a>
     <a href="https://nextjs.org/"><img src="https://img.shields.io/badge/Next.js-16-000000?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js 16"/></a>
