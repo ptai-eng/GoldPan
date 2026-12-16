@@ -7,12 +7,12 @@
   <p>Local multimodal data refinery, repo context firewall, offline Vietnamese OCR, and hybrid RAG engine (Multilingual E5 ONNX + SQLite FTS5) with a 9-tool MCP server and web workspace.</p>
 
   <p>
-    <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+"/></a>
-    <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/FastAPI-0.115+-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI"/></a>
-    <a href="https://nextjs.org/"><img src="https://img.shields.io/badge/Next.js-16-000000?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js 16"/></a>
-    <a href="https://www.trychroma.com/"><img src="https://img.shields.io/badge/ChromaDB_%2B_SQLite_FTS5-Multilingual_E5_ONNX-FACC15?style=for-the-badge&logoColor=black" alt="ChromaDB + SQLite FTS5"/></a>
-    <a href="https://modelcontextprotocol.io/"><img src="https://img.shields.io/badge/MCP_Server-9_Tools_%2B_Repo_Firewall-EAB308?style=for-the-badge&logoColor=black" alt="MCP Server"/></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge" alt="MIT License"/></a>
+    <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"/></a>
+    <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/FastAPI-0.115+-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI"/></a>
+    <a href="https://nextjs.org/"><img src="https://img.shields.io/badge/Next.js-16-000000?style=flat-square&logo=next.js&logoColor=white" alt="Next.js 16"/></a>
+    <a href="https://www.trychroma.com/"><img src="https://img.shields.io/badge/ChromaDB_%2B_SQLite_FTS5-Multilingual_E5_ONNX-FACC15?style=flat-square&logoColor=black" alt="ChromaDB + SQLite FTS5"/></a>
+    <a href="https://modelcontextprotocol.io/"><img src="https://img.shields.io/badge/MCP_Server-9_Tools_%2B_Repo_Firewall-EAB308?style=flat-square&logoColor=black" alt="MCP Server"/></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="MIT License"/></a>
   </p>
 
   <p>
