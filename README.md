@@ -1,7 +1,10 @@
+<p align="center">
+  <img src="assets/goldpan-hero-banner.png" alt="GoldPan AI: Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR and Local Hybrid RAG Workspace" width="100%"/>
+</p>
+
 <div align="center">
-  <img src="assets/goldpan-hero-banner.png" alt="GoldPan: Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR and Local Hybrid RAG Workspace" width="100%"/>
-  <br/>
-  <br/>
+  <h1>GoldPan AI</h1>
+  <p>Local multimodal data refinery, repo context firewall, offline Vietnamese OCR, and hybrid RAG engine (Multilingual E5 ONNX + SQLite FTS5) with a 9-tool MCP server and web workspace.</p>
 
   <p>
     <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+"/></a>
