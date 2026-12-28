@@ -1,19 +1,50 @@
+import ipaddress
+import logging
 import os
 import re
-from urllib.parse import urlparse
+import socket
+from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import requests
 import trafilatura
 from bs4 import BeautifulSoup
 
+from goldpan import __version__
 from goldpan.core.schemas import DocumentInfo, RawContent
 from goldpan.firewall.context_firewall import AgentContextFirewall
+
+logger = logging.getLogger(__name__)
+
+_BLOCKED_HOSTNAMES = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "localhost",
+    }
+)
+
+
+def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if an IP (or IPv4-mapped IPv6 address) is non-public/internal."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
 
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36 GoldPanAI/3.0"
+        f"Chrome/131.0.0.0 Safari/537.36 GoldPanAI/{__version__}"
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
@@ -28,19 +59,100 @@ class HybridWebExtractor:
         self,
         use_playwright_fallback: bool = True,
         firewall_mode: str = "sanitize",
+        allow_private_hosts: bool = False,
     ) -> None:
         self.use_playwright_fallback = use_playwright_fallback
         self.firewall_mode = firewall_mode
+        self.allow_private_hosts = allow_private_hosts
         self.firewall = AgentContextFirewall(mode=firewall_mode)
 
+    def _allow_private_urls(self) -> bool:
+        return (
+            self.allow_private_hosts
+            or os.environ.get("GOLDPAN_ALLOW_PRIVATE_URLS") == "1"
+        )
+
     def _validate_url(self, url: str) -> str:
-        parsed = urlparse(url.strip())
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        cleaned = url.strip()
+        parsed = urlparse(cleaned)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if scheme not in ("http", "https") or not parsed.netloc or not host:
             raise ValueError(f"Invalid URL scheme or host: {url}")
-        host = (parsed.hostname or "").lower()
-        if host in ("169.254.169.254", "metadata.google.internal"):
-            raise ValueError("Blocked cloud metadata endpoint.")
-        return url.strip()
+
+        if self._allow_private_urls():
+            return cleaned
+
+        if host in _BLOCKED_HOSTNAMES or host.endswith((".localhost", ".local")):
+            raise ValueError(f"Blocked local or metadata hostname: {host}")
+
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+
+        if literal_ip is not None:
+            if _is_forbidden_ip(literal_ip):
+                raise ValueError(f"Blocked non-public IP address: {host}")
+            return cleaned
+
+        port = parsed.port or (443 if scheme == "https" else 80)
+        try:
+            addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            logger.debug(
+                "DNS resolution failed during URL validation for host: %s", host
+            )
+            return cleaned
+
+        for info in addr_infos:
+            resolved_ip_str = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(resolved_ip_str)
+            except ValueError:
+                continue
+            if _is_forbidden_ip(resolved_ip):
+                raise ValueError(
+                    f"Blocked host '{host}' resolving to non-public IP: "
+                    f"{resolved_ip_str}"
+                )
+
+        return cleaned
+
+    def _safe_http_get(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: int = 12,
+        max_redirects: int = 5,
+    ) -> requests.Response:
+        current_url = self._validate_url(url)
+        req_headers = headers if headers is not None else DEFAULT_HEADERS
+
+        for _ in range(max_redirects + 1):
+            response = requests.get(
+                current_url,
+                headers=req_headers,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            if 300 <= response.status_code < 400:
+                location = response.headers.get("Location") or response.headers.get(
+                    "location"
+                )
+                if not location:
+                    return response
+                next_url = urljoin(current_url, str(location).strip())
+                close_fn = getattr(response, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                current_url = self._validate_url(next_url)
+                continue
+            return response
+
+        raise ValueError(
+            f"Too many redirects (exceeded {max_redirects}) for URL: {url}"
+        )
 
     def _extract_youtube_id(self, url: str) -> str | None:
         parsed = urlparse(url)
@@ -84,7 +196,7 @@ class HybridWebExtractor:
         computed_hidden_stripped = 0
 
         try:
-            response = requests.get(url, headers=DEFAULT_HEADERS, timeout=12)
+            response = self._safe_http_get(url, headers=DEFAULT_HEADERS, timeout=12)
             response.raise_for_status()
             html = response.text
             soup = BeautifulSoup(html, "html.parser")
@@ -96,6 +208,8 @@ class HybridWebExtractor:
                     html = pw_html
                     computed_hidden_stripped += stripped
                     soup = BeautifulSoup(html, "html.parser")
+        except ValueError:
+            raise
         except Exception as req_err:
             if self.use_playwright_fallback:
                 pw_html, stripped = self._extract_with_playwright(url)
@@ -198,11 +312,36 @@ class HybridWebExtractor:
                         "No headless Chromium/Chrome/Edge binary available"
                     )
                 page = browser.new_page(user_agent=DEFAULT_HEADERS["User-Agent"])
-                page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                try:
+                    if url.lower().startswith(("http://", "https://")):
 
-                should_remove = self.firewall_mode != "audit"
-                stripped_count = page.evaluate(
-                    """
+                        def _route_guard(route: Any) -> None:
+                            req_url = route.request.url
+                            lower_req = req_url.lower()
+                            if lower_req.startswith(("http://", "https://")):
+                                try:
+                                    self._validate_url(req_url)
+                                except ValueError:
+                                    logger.warning(
+                                        "[Playwright SSRF Guard] Blocked request to %s",
+                                        req_url,
+                                    )
+                                    route.abort()
+                                    return
+                            elif lower_req.startswith(("data:", "blob:", "about:")):
+                                pass
+                            else:
+                                route.abort()
+                                return
+                            route.continue_()
+
+                        page.route("**/*", _route_guard)
+
+                    page.goto(url, wait_until="domcontentloaded", timeout=15000)
+
+                    should_remove = self.firewall_mode != "audit"
+                    stripped_count = page.evaluate(
+                        """
                     (shouldRemove) => {
                         let count = 0;
                         const elements = Array.from(document.querySelectorAll('*'));
@@ -242,13 +381,14 @@ class HybridWebExtractor:
                         return count;
                     }
                     """,
-                    should_remove,
-                )
-                html = page.content()
-                browser.close()
-                return html, int(stripped_count or 0)
+                        should_remove,
+                    )
+                    html = page.content()
+                    return html, int(stripped_count or 0)
+                finally:
+                    browser.close()
         except Exception as e:
-            print(f"[Playwright Fallback] Warning: {e}")
+            logger.warning("[Playwright Fallback] Warning: %s", e)
             # Graceful deterministic fallback when Chromium binary is not installed
             try:
                 raw_html = ""
@@ -262,7 +402,9 @@ class HybridWebExtractor:
                     with open(local_path, "r", encoding="utf-8", errors="ignore") as f:
                         raw_html = f.read()
                 elif url.startswith(("http://", "https://")):
-                    resp = requests.get(url, headers=DEFAULT_HEADERS, timeout=12)
+                    resp = self._safe_http_get(
+                        url, headers=DEFAULT_HEADERS, timeout=12
+                    )
                     if resp.ok:
                         raw_html = resp.text
                 if raw_html:

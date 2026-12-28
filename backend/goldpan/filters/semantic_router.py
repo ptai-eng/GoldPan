@@ -1,10 +1,13 @@
 import concurrent.futures
+import logging
 import re
 
 from google import genai
 from google.genai import types
 
 from goldpan.core.schemas import FilteredContent, RawContent
+
+logger = logging.getLogger(__name__)
 
 
 def _split_preserving_fences(text: str) -> list[str]:
@@ -167,7 +170,9 @@ Just output the clean Markdown text."""
 
                 return idx, c_text.strip()
             except Exception as e:
-                print(f"[SemanticRouter] Gemini API Failed on chunk {idx}: {e}")
+                logger.warning(
+                    "[SemanticRouter] Gemini API Failed on chunk %d: %s", idx, e
+                )
                 return idx, chunk
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:

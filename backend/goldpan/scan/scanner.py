@@ -46,20 +46,25 @@ class CodeScanner:
         suspicious_files: list[str] = []
         files_scanned = 0
         highest_risk = 0.0
+        read_errors_skipped = 0
+        read_error_unknowns: list[str] = []
+        walker_skipped = 0
+        walker_unknowns: list[str] = []
 
         gen = walker.walk()
         while True:
             try:
                 full_path, rel_posix = next(gen)
             except StopIteration as stop:
-                files_skipped, residual_unknowns = stop.value if stop.value else (0, [])
+                if stop.value:
+                    walker_skipped, walker_unknowns = stop.value
                 break
 
             try:
                 raw_text = full_path.read_text(encoding="utf-8", errors="replace")
             except Exception as e:
-                files_skipped += 1
-                residual_unknowns.append(f"Failed to read file ({e}): {rel_posix}")
+                read_errors_skipped += 1
+                read_error_unknowns.append(f"Failed to read file ({e}): {rel_posix}")
                 continue
 
             files_scanned += 1
@@ -101,6 +106,8 @@ class CodeScanner:
                 target_file.write_text(cleansed_text, encoding="utf-8")
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        files_skipped = walker_skipped + read_errors_skipped
+        residual_unknowns = [*walker_unknowns, *read_error_unknowns]
 
         completeness = (
             "complete" if not residual_unknowns and files_skipped == 0 else "partial"

@@ -1,6 +1,8 @@
 """Multi-Layer Agent Context Firewall (HTML/CSS DOM, PDF/DOCX Stealth, Unicode Tags, Delimiters, Spotlighting)."""
 
+import html
 import re
+import secrets
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -677,18 +679,25 @@ def build_provenance_meta(
     }
 
 
+_RE_SPOTLIGHT_TAG = re.compile(r"<(/?untrusted_document_content\b)", re.IGNORECASE)
+
+
 def spotlight_untrusted_content(
     text: str,
     source: str,
     report: FirewallReport | None = None,
 ) -> str:
     """Wrap untrusted extracted or retrieved content in XML Data Spotlighting tags for MCP agents."""
-    mode = report.mode if report else "sanitize"
+    mode = html.escape(str(report.mode if report else "sanitize"), quote=True)
     risk = report.risk_score if report else 0.0
-    signals_str = ",".join(report.signals) if (report and report.signals) else "none"
+    signals_raw = ",".join(report.signals) if (report and report.signals) else "none"
+    safe_source = html.escape(str(source), quote=True)
+    safe_signals = html.escape(signals_raw, quote=True)
+    nonce = secrets.token_hex(6)
+    safe_text = _RE_SPOTLIGHT_TAG.sub(r"&lt;\1", text)
     return (
-        f'<untrusted_document_content source="{source}" '
-        f'firewall_mode="{mode}" risk_score="{risk}" signals="{signals_str}">\n'
-        f"{text}\n"
+        f'<untrusted_document_content source="{safe_source}" '
+        f'firewall_mode="{mode}" risk_score="{risk}" signals="{safe_signals}" nonce="{nonce}">\n'
+        f"{safe_text}\n"
         f"</untrusted_document_content>"
     )

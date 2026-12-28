@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "goldpan"
-version = "3.3.0"
+version = "3.3.1"
 description = "Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR, Multilingual E5 ONNX + SQLite FTS5 RAG & MCP Server"
 readme = "README.md"
 license = { file = "LICENSE" }

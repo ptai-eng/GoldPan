@@ -20,6 +20,7 @@ if BACKEND_DIR not in sys.path:
 
 import main as backend_main
 from fastapi.testclient import TestClient
+from goldpan import __version__
 from goldpan.bench.runner import GoldPanBenchRunner
 from goldpan.cli import app as cli_app
 from goldpan.core.exceptions import ExtractionError, PromptInjectionBlockedError
@@ -190,7 +191,7 @@ def test_mcp_server_contracts():
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
         )
         assert init_res["result"]["serverInfo"]["name"] == "goldpan-mcp"
-        assert init_res["result"]["serverInfo"]["version"] == "3.3.0"
+        assert init_res["result"]["serverInfo"]["version"] == __version__
 
         # 2. tools/list
         tools_res = server.handle_request(
@@ -326,7 +327,7 @@ def test_cli_commands():
     runner = CliRunner()
     ver_res = runner.invoke(cli_app, ["version"])
     assert ver_res.exit_code == 0
-    assert "GoldPan AI v3.3.0" in ver_res.stdout
+    assert f"GoldPan AI v{__version__}" in ver_res.stdout
 
     sample_file = os.path.join(ROOT_DIR, "README.md")
     ext_res = runner.invoke(
@@ -976,7 +977,7 @@ def test_v3_2_playwright_tier2_firewall_and_templates():
     client = TestClient(backend_main.app)
     h_res = client.get("/health")
     assert h_res.status_code == 200
-    assert h_res.json()["version"] == "3.3.0"
+    assert h_res.json()["version"] == __version__
 
     print(
         "[PASS] GoldPan v3.2 Playwright Tier-2 Firewall & Contributor CI Templates verified\n"

@@ -19,7 +19,7 @@ from .scan import CodeScanner
 
 app = typer.Typer(
     name="goldpan",
-    help="GoldPan AI v3.2 — Privacy-First Multimodal Data Refinery, Playwright Tier-2 Firewall, Offline Vietnamese OCR, Multilingual E5 ONNX RAG & MCP Engine.",
+    help=f"GoldPan AI v{__version__} — Privacy-First Multimodal Data Refinery, Playwright Tier-2 Firewall, Offline Vietnamese OCR, Multilingual E5 ONNX RAG & MCP Engine.",
     add_completion=False,
 )
 console = Console()
@@ -355,7 +355,7 @@ def scan_cmd(
     fail_on_risk: float | None = typer.Option(
         None,
         "--fail-on-risk",
-        help="Exit with code 1 if any file reaches or exceeds this risk threshold (e.g. 0.70).",
+        help="Exit with code 1 if any file reaches or exceeds this risk threshold (0.0-1.0; 0.0 fails on any suspicious or non-zero risk).",
     ),
     output_file: str | None = typer.Option(
         None,
@@ -368,6 +368,12 @@ def scan_cmd(
     if mode == "sanitize" and not out_dir:
         console.print(
             "[bold red]Error:[/bold red] When running with `--mode sanitize`, you must provide `--out-dir` to avoid in-place code mutation."
+        )
+        raise typer.Exit(code=2)
+
+    if fail_on_risk is not None and not (0.0 <= fail_on_risk <= 1.0):
+        console.print(
+            "[bold red]Error:[/bold red] `--fail-on-risk` must be between 0.0 and 1.0."
         )
         raise typer.Exit(code=2)
 
@@ -403,8 +409,10 @@ def scan_cmd(
             typer.echo(output_text)
 
     if fail_on_risk is not None:
-        threshold = 0.70 if fail_on_risk == 0.0 else fail_on_risk
-        if report.highest_risk >= threshold:
+        if fail_on_risk == 0.0:
+            if report.is_suspicious or report.highest_risk > 0.0:
+                raise typer.Exit(code=1)
+        elif report.highest_risk >= fail_on_risk:
             raise typer.Exit(code=1)
 
 
@@ -423,7 +431,9 @@ def doctor_cmd(
         typer.echo(json.dumps(diag, ensure_ascii=False, indent=2))
         return
 
-    table = Table(title="GoldPan AI v3.2 — System & Hardware Doctor", show_header=True)
+    table = Table(
+        title=f"GoldPan AI v{__version__} — System & Hardware Doctor", show_header=True
+    )
     table.add_column("Diagnostic Check", style="bold cyan")
     table.add_column("Status / Value", style="white")
     table.add_row("Operating System", str(diag["os"]))
@@ -537,7 +547,7 @@ def bench_cmd(
     ci_gate: bool = typer.Option(
         False,
         "--ci-gate",
-        help="Enforce v3.0 quality gates (exit code 1 on regression).",
+        help=f"Enforce v{__version__} quality gates (exit code 1 on regression).",
     ),
     as_json: bool = typer.Option(
         False, "--json", help="Emit raw JSON results to stdout."
@@ -561,7 +571,7 @@ def bench_cmd(
         console.print(
             Panel(
                 md_report,
-                title="GoldPan Bench v3.0 Evaluation Report",
+                title=f"GoldPan Bench v{__version__} Evaluation Report",
                 border_style="green",
             )
         )

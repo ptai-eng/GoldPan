@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from .. import __version__
 from ..core.schemas import Finding
 
 
@@ -134,7 +135,7 @@ class ScanReport(BaseModel):
                     "tool": {
                         "driver": {
                             "name": "GoldPan Repo Context Firewall",
-                            "version": "3.3.0",
+                            "version": __version__,
                             "informationUri": "https://github.com/ptai-eng/GoldPan",
                             "rules": list(rule_registry.values()),
                         }

@@ -47,7 +47,7 @@ For pages that hide text through external stylesheets, `web_extractor.py` runs T
 
 Repository scanning (`goldpan scan` in `backend/goldpan/scan/`) walks source trees while honoring `.gitignore` rules via `pathspec`. Each finding includes exact line and column numbers, and valid zero-width emoji sequences (`👨‍👩‍👧‍👦`, `🧑‍💻`) are whitelisted. You can switch between `profile="code"` (aware of fenced and inline code syntax) and `profile="text"`, export SARIF 2.1.0 for GitHub Code Scanning, or pipe clean file lists directly into Repomix (`goldpan scan . --list-clean | repomix --include -`).
 
-Both document and repo scans score English and Vietnamese imperative override payloads (`risk_score` from `0.0` to `1.0`, along with matched `signals`) while treating security documentation as benign hard negatives. Clean output can be wrapped in `<untrusted_document_content source="..." firewall_mode="..." risk_score="...">` tags with `_meta.provenance.firewall` metadata attached. See [`THREAT_MODEL.md`](THREAT_MODEL.md) for the full threat model.
+Both document and repo scans score English and Vietnamese imperative override payloads (`risk_score` from `0.0` to `1.0`, along with matched `signals`) while treating security documentation as benign hard negatives. Clean output can be wrapped in `<untrusted_document_content source="..." firewall_mode="..." risk_score="..." signals="..." nonce="...">` tags (with escaped attributes and embedded closing tags) and `_meta.provenance.firewall` metadata attached. See [`THREAT_MODEL.md`](THREAT_MODEL.md) for the full threat model.
 
 ### 2. Multilingual and Vietnamese hybrid RAG (`backend/goldpan/kb/`)
 
@@ -65,7 +65,7 @@ $$T(x, y) = \mu(x, y) \cdot \left[1 + k \cdot \left(\frac{\sigma(x, y)}{R} - 1\r
 
 A projection-profile deskew pass (`-5°` to `+5°`) then straightens tilted phone captures under uneven shadows.
 
-`engine.py` walks an offline fallback chain (`RapidOCR (ONNX)` $\rightarrow$ `pytesseract (vie+eng)` $\rightarrow$ `VietOCR` $\rightarrow$ deterministic `builtin_glyph`). OCR confidence and active backend details are returned across the CLI (`goldpan ocr`), MCP (`goldpan_ocr`), and REST (`/api/ocr`, `/api/extract/file`).
+`engine.py` walks an offline fallback chain (`RapidOCR (ONNX)` $\rightarrow$ `pytesseract (vie+eng)` $\rightarrow$ deterministic `builtin_glyph`). OCR confidence, active backend details, `FirewallReport` telemetry, and page-truncation coverage are returned across the CLI (`goldpan ocr`), MCP (`goldpan_ocr`), and REST (`/api/ocr`, `/api/extract/file`).
 
 ### 4. Hardware-aware ONNX acceleration (`goldpan doctor`)
 
@@ -180,9 +180,9 @@ Register `goldpan-mcp` in Claude Desktop, Claude Code, Cursor, or Antigravity:
 | MCP Tool | Arguments | Description |
 | :--- | :--- | :--- |
 | `goldpan_extract` | `source`, `detail="summary"`, `max_chars=4000`, `ingest_to_kb=false`, `firewall_mode="sanitize"`, `spotlight=false` | Extracts clean Markdown protected by Tier-1/Tier-2 Agent Context Firewall with `_meta.provenance.firewall` telemetry. |
-| `goldpan_scan_repo` | `path="."`, `mode="audit"`, `profile="code"`, `detail="summary"`, `max_tokens=4000` | Scans entire repository for codebase prompt injection, Trojan Source bidi, ASCII smuggling, and exfil beacons with `_meta.provenance.firewall` telemetry. |
-| `goldpan_ocr` | `source`, `dpi=200`, `spotlight=true` | Runs Offline Vietnamese OCR (Sauvola 2D adaptive binarization + `RapidOCR`/`Tesseract`/`VietOCR`) on scanned PDFs or images. |
-| `goldpan_kb_ingest` | `markdown`, `title`, `source`, `prefer_local=true` | Chunks with `HierarchicalBreadcrumbChunker`, indexes into `goldpan_kb_e5_v3` + SQLite FTS5, and saves `KB/*.md`. |
+| `goldpan_scan_repo` | `path="."`, `detail="summary"`, `profile="code"`, `include`, `exclude`, `max_tokens=3000`, `max_file_kb=1024` | Scans entire repository for codebase prompt injection, Trojan Source bidi, ASCII smuggling, and exfil beacons with token-budgeted findings, temp-dir export for `detail="complete"`, and `_meta.provenance.firewall` telemetry. |
+| `goldpan_ocr` | `source`, `dpi=200`, `max_pages=25`, `firewall_mode="sanitize"`, `spotlight=false` | Runs Offline Vietnamese OCR (Sauvola 2D adaptive binarization + `RapidOCR`/`pytesseract`/`builtin_glyph`) on scanned PDFs or images with real `FirewallReport` propagation and page-truncation coverage. |
+| `goldpan_kb_ingest` | `markdown`, `title`, `source`, `prefer_local=true`, `firewall_mode="sanitize"` | Runs `AgentContextFirewall` before saving `KB/*.md`, chunks with `HierarchicalBreadcrumbChunker`, and indexes into `goldpan_kb_e5_v3` + SQLite FTS5 with persisted `firewall_*` metadata. |
 | `goldpan_kb_search` | `query`, `n_results=4`, `detail="summary"`, `spotlight=false` | Runs Hybrid RRF search across Multilingual E5 (384d), SQLite FTS5 BM25, and Gemini (768d). |
 | `goldpan_kb_audit` | *(none)* | Scans all indexed chunks in the Knowledge Base using `AgentContextFirewall(mode="audit")`. |
 | `goldpan_doctor` | *(none)* | Returns hardware execution provider tier, warmup latency, OCR backend status, FTS5 health, and v2->v3 migration status. |
@@ -195,16 +195,18 @@ The FastAPI backend listens on port `8000`:
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/health` | Health check returning API status and version (`v3.3.0`). |
-| `POST` | `/api/extract/url` | Scrapes web URL, runs Tier-1/Tier-2 Context Firewall, and returns cleaned Markdown. |
+| `GET` | `/health` | Health check returning API status and version (`v3.3.1`). |
+| `POST` | `/api/extract/url` | Scrapes web URL (with SSRF guardrails), runs Tier-1/Tier-2 Context Firewall, and returns cleaned Markdown. |
 | `POST` | `/api/extract/file` | Extracts documents (`.pdf`, `.docx`, `.xlsx`, `.pptx`, `.html`, images) with OCR fallback. |
-| `POST` | `/api/kb/ingest` | Chunks and indexes Markdown into Multilingual E5 + SQLite FTS5. |
-| `POST` | `/api/kb/search` | Performs Hybrid RRF search across E5 vector embeddings and SQLite FTS5 lexical index. |
-| `GET` | `/api/kb/list` | Returns list of all indexed documents in the Knowledge Base. |
-| `DELETE`| `/api/kb/delete/{id}` | Deletes document vectors, FTS5 rows, and physical `KB/*.md` file. |
+| `POST` | `/api/kb/ingest` | Runs `AgentContextFirewall` (`firewall_mode`), chunks, and indexes Markdown into Multilingual E5 + SQLite FTS5 (HTTP `422` on `strict` block). |
+| `POST` | `/api/kb/search` | Performs Hybrid RRF search across E5 vector embeddings and SQLite FTS5 lexical index with `_meta.provenance`. |
+| `POST` | `/api/kb/chat` | Answers questions over retrieved KB passages (offline extractive mode or Gemini RAG with `X-Gemini-Api-Key`). |
+| `GET` | `/api/kb/documents` | Returns all indexed documents in the Knowledge Base plus v2->v3 migration status. |
+| `DELETE` | `/api/kb/documents/{document_id}` | Deletes document vectors, FTS5 rows, and physical `KB/*.md` file. |
+| `POST` | `/api/kb/reindex` | Re-indexes `KB/*.md` files into the v3 E5 + SQLite FTS5 collections. |
+| `GET` | `/api/kb/audit` | Audits all indexed Knowledge Base collections (`local_collection`, `gemini_collection`, and legacy collection if present) for prompt injection signatures. |
 | `POST` | `/api/ocr` | Standalone Vietnamese & multilingual OCR endpoint for scanned PDFs and images. |
-| `GET` | `/api/doctor` | Returns hardware execution provider, ONNX warmup latency, and collection stats. |
-| `GET` | `/api/audit` | Audits all indexed Knowledge Base chunks for prompt injection signatures. |
+| `GET` | `/api/doctor` | Returns hardware execution provider, ONNX warmup latency, `persist_dir` (`backend/chroma_data/`), and collection stats. |
 
 ## Workspace tour
 
@@ -254,7 +256,8 @@ npm run dev
 - `v3.0.0`: Upgraded dense retrieval to `intfloat/multilingual-e5-small` (`query:` / `passage:`), added persistent SQLite FTS5 (`WAL` mode with Vietnamese diacritic folding), `TCVN3`/`VNI-Windows` decoding, `HierarchicalBreadcrumbChunker`, Tier-1 `AgentContextFirewall`, 3-tier GPU diagnostics (`goldpan doctor`), and `GoldPan Bench` (`--ci-gate`).
 - `v3.1.0`: Added `goldpan.ocr` (`is_scanned_pdf`, 2D integral-image Sauvola adaptive binarization, and the `RapidOCR`/`Tesseract`/`VietOCR` fallback chain), the `goldpan_ocr` MCP tool, and Tier-2 `CoreMLExecutionProvider` (Apple Silicon) and `OpenVINOExecutionProvider` (Intel) support.
 - `v3.2.0` (LTS): Added headless Playwright `window.getComputedStyle(el)` and `<style>` AST DOM sanitization, atomic FTS5 chunk deletion, a Next.js 16 Playwright E2E suite, GitHub contributor templates, and passing CI across `ubuntu-latest`, `windows-latest`, and `macos-latest`.
-- `v3.3.0` (current): Added the repo context firewall (`goldpan scan`, `CodeScanner`, and `RepoWalker` with `.gitignore` support via `pathspec`), line- and column-exact findings, zero-width emoji whitelisting (`👨‍👩‍👧‍👦`, `🧑‍💻`), non-destructive sanitization (`--out-dir`), SARIF 2.1.0 output for GitHub Code Scanning, the 9th MCP tool (`goldpan_scan_repo`), Repomix integration (`--list-clean`), and the Track C benchmark gate (TPR 100%, FPR 0%).
+- `v3.3.0`: Added the repo context firewall (`goldpan scan`, `CodeScanner`, and `RepoWalker` with `.gitignore` support via `pathspec`), line- and column-exact findings, zero-width emoji whitelisting (`👨‍👩‍👧‍👦`, `🧑‍💻`), non-destructive sanitization (`--out-dir`), SARIF 2.1.0 output for GitHub Code Scanning, the 9th MCP tool (`goldpan_scan_repo`), Repomix integration (`--list-clean`), and the Track C benchmark gate (TPR 100%, FPR 0%).
+- `v3.3.1` (current): Stability, MCP stdio hygiene, and security-hardening patch fixing all 10 `v3.3.0` audit defects: zero non-JSON-RPC `stdout` pollution in `goldpan-mcp`, `CodeScanner.scan()` unreadable-file crash fix, unified `backend/chroma_data/` default resolution via `resolve_default_chroma_dir()`, `goldpan_scan_repo` `max_tokens` budgeting + temp-dir export + `profile`/`max_file_kb`, hardened XML Spotlighting (`html.escape` + `nonce` + embedded tag escaping), OCR fallback chain cleanup (`RapidOCR` -> `pytesseract` -> `builtin_glyph`) with real `FirewallReport` and `max_pages` truncation reporting, firewalled `goldpan_kb_ingest` + multi-collection `audit_kb()`, SSRF private/metadata/redirect blocking (`GOLDPAN_ALLOW_PRIVATE_URLS=1` opt-in), thread-safe FastAPI KB routes + explicit CORS + `POST /api/kb/search`, proper JSON-RPC `-32002`/`-32602`/`-32603` errors, `--fail-on-risk 0.0` handling, and dynamic version tracking.
 
 Ideas under consideration for `v4.0`: optional local Whisper ONNX audio transcription (`goldpan[asr]`), entity-linked GraphRAG over statutory cross-references, and Docker Compose deployment profiles.
 

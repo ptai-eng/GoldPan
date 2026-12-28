@@ -8,6 +8,7 @@ from typing import Any
 
 from PIL import Image
 
+from ..core.schemas import FirewallReport
 from ..filters.vn_encoding import normalize_vietnamese_text
 from ..firewall.context_firewall import AgentContextFirewall
 from .image_preprocess import detect_text_bands, preprocess_ocr_image
@@ -24,6 +25,9 @@ class PageOCRResult:
     backend: str
     lines_count: int
     duration_ms: float = 0.0
+    firewall_report: FirewallReport = field(
+        default_factory=lambda: FirewallReport(mode="sanitize")
+    )
 
 
 @dataclass
@@ -36,6 +40,11 @@ class OCRResult:
     backend: str = "none"
     is_scanned: bool = False
     total_duration_ms: float = 0.0
+    firewall_report: FirewallReport = field(
+        default_factory=lambda: FirewallReport(mode="sanitize")
+    )
+    total_pages: int = 0
+    truncated_pages: int = 0
 
 
 class VietnameseOfflineOCR:
@@ -46,8 +55,7 @@ class VietnameseOfflineOCR:
     Multi-Backend Priority:
     1. `rapidocr_onnxruntime` (Pure ONNX Runtime, lightweight, multilingual & Vietnamese)
     2. `pytesseract` (Tesseract with 'vie' or 'vie+eng' language data)
-    3. `vietocr` (Transformer/ONNX Vietnamese recognition)
-    4. `LightweightGlyphOCR` (Built-in layout/band recognizer with guaranteed fallback)
+    3. `LightweightGlyphOCR` (Built-in layout/band recognizer with guaranteed fallback)
     """
 
     def __init__(
@@ -65,6 +73,19 @@ class VietnameseOfflineOCR:
         self._rapidocr_engine: Any = None
         self._init_backend()
 
+    def _is_pytesseract_available(self) -> bool:
+        try:
+            import pytesseract
+
+            if shutil.which("tesseract"):
+                return True
+            cmd = getattr(pytesseract.pytesseract, "tesseract_cmd", None)
+            if cmd and (shutil.which(cmd) or Path(cmd).exists()):
+                return True
+        except ImportError:
+            pass
+        return False
+
     def _detect_best_backend(self) -> str:
         # Check 1: rapidocr_onnxruntime (preferred pure ONNX backend)
         try:
@@ -74,24 +95,9 @@ class VietnameseOfflineOCR:
         except ImportError:
             pass
 
-        # Check 2: vietocr
-        try:
-            import vietocr  # noqa: F401
-
-            return "vietocr"
-        except ImportError:
-            pass
-
-        # Check 3: pytesseract with installed tesseract binary
-        try:
-            import pytesseract
-
-            if shutil.which("tesseract") or getattr(
-                pytesseract.pytesseract, "tesseract_cmd", None
-            ):
-                return "pytesseract"
-        except ImportError:
-            pass
+        # Check 2: pytesseract with installed tesseract binary
+        if self._is_pytesseract_available():
+            return "pytesseract"
 
         return "builtin_glyph"
 
@@ -102,7 +108,11 @@ class VietnameseOfflineOCR:
 
                 self._rapidocr_engine = RapidOCR()
             except Exception:
-                self._active_backend = "builtin_glyph"
+                self._active_backend = (
+                    "pytesseract"
+                    if self._is_pytesseract_available()
+                    else "builtin_glyph"
+                )
 
     @property
     def active_backend(self) -> str:
@@ -158,7 +168,7 @@ class VietnameseOfflineOCR:
         nfc_text, _ = normalize_vietnamese_text(raw_text)
 
         # 2. Inspect & Sanitize with Agent Context Firewall
-        clean_text, _ = self.firewall.process_text(nfc_text)
+        clean_text, fw_report = self.firewall.process_text(nfc_text)
 
         lines_count = len([line for line in clean_text.splitlines() if line.strip()])
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -170,6 +180,7 @@ class VietnameseOfflineOCR:
             backend=backend_used,
             lines_count=lines_count,
             duration_ms=duration_ms,
+            firewall_report=fw_report,
         )
 
     def extract_from_pdf(
@@ -194,6 +205,9 @@ class VietnameseOfflineOCR:
                 backend=self._active_backend,
                 is_scanned=scanned_flag,
                 total_duration_ms=0.0,
+                firewall_report=FirewallReport(mode=self.firewall_mode),
+                total_pages=total_pages,
+                truncated_pages=max(0, total_pages),
             )
 
         page_results: list[PageOCRResult] = []
@@ -216,6 +230,32 @@ class VietnameseOfflineOCR:
             if page_results
             else 0.0
         )
+
+        max_risk = 0.0
+        ordered_signals: list[str] = []
+        seen_signals: set[str] = set()
+        total_sanitized = 0
+        any_suspicious = False
+        for p in page_results:
+            rep = p.firewall_report
+            max_risk = max(max_risk, rep.risk_score)
+            for sig in rep.signals:
+                if sig not in seen_signals:
+                    seen_signals.add(sig)
+                    ordered_signals.append(sig)
+            total_sanitized += rep.sanitized_count
+            if rep.is_suspicious:
+                any_suspicious = True
+
+        agg_report = FirewallReport(
+            mode=self.firewall_mode,
+            risk_score=max_risk,
+            is_suspicious=any_suspicious,
+            sanitized_count=total_sanitized,
+            signals=ordered_signals,
+            untrusted_content=True,
+        )
+        truncated_pages = max(0, total_pages - len(page_images))
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         return OCRResult(
@@ -225,6 +265,9 @@ class VietnameseOfflineOCR:
             backend=self._active_backend,
             is_scanned=scanned_flag,
             total_duration_ms=total_ms,
+            firewall_report=agg_report,
+            total_pages=total_pages,
+            truncated_pages=truncated_pages,
         )
 
     def _extract_builtin(self, img: Image.Image) -> tuple[str, float]:

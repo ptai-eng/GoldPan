@@ -7,6 +7,7 @@ BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
+from goldpan import __version__
 from main import app
 
 SAMPLES_DIR = os.path.join(os.path.dirname(__file__), "samples")
@@ -18,7 +19,7 @@ def test_health_endpoint():
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "ok"
-    assert data["version"] == "3.3.0"
+    assert data["version"] == __version__
 
 
 def test_doctor_and_audit_endpoints():

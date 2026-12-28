@@ -9,31 +9,43 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from goldpan import __version__
 from goldpan.core.exceptions import PromptInjectionBlockedError
 from goldpan.core.pipeline import GoldPanPipeline
+from goldpan.core.schemas import FirewallReport
 from goldpan.extractors.liteparse_wrapper import LiteParseExtractor
 from goldpan.extractors.markitdown_wrapper import MarkItDownExtractor
 from goldpan.extractors.web_extractor import HybridWebExtractor
 from goldpan.filters.heuristic_filter import HeuristicFilter
 from goldpan.filters.semantic_router import SemanticRouterFilter
-from goldpan.firewall.context_firewall import build_provenance_meta
+from goldpan.firewall.context_firewall import (
+    AgentContextFirewall,
+    build_provenance_meta,
+)
 from goldpan.formatters.markdown_formatter import AIFriendlyMarkdownFormatter
 from goldpan.kb.chroma_manager import ChromaManager, compute_document_id
 from goldpan.kb.onnx_embedder import collect_doctor_diagnostics
 from google import genai
 from pydantic import BaseModel
 
+VALID_FIREWALL_MODES = ("sanitize", "audit", "strict")
+
 app = FastAPI(
     title="GoldPan AI API",
     description="Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR, Multilingual E5 ONNX RAG & Agent Context Firewall",
-    version="3.3.0",
+    version=__version__,
 )
 
 # Enable CORS for Next.js frontend
+_cors_env = os.environ.get("GOLDPAN_CORS_ORIGINS", "")
+ALLOWED_CORS_ORIGINS = [
+    origin.strip() for origin in _cors_env.split(",") if origin.strip()
+] or ["http://localhost:3000", "http://127.0.0.1:3000"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_credentials="*" not in ALLOWED_CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -56,11 +68,63 @@ class IngestRequest(BaseModel):
     markdown: str
     metadata: dict
     prefer_local: bool = False
+    firewall_mode: str = "sanitize"
+
+
+class SearchRequest(BaseModel):
+    query: str
+    n_results: int = 4
 
 
 class ChatRequest(BaseModel):
     message: str
     history: list = []
+
+
+def _aggregate_firewall_from_hits(hits: list[dict]) -> FirewallReport:
+    seen: set[str] = set()
+    signals: list[str] = []
+    max_risk = 0.0
+    any_suspicious = False
+    mode = "sanitize"
+    found_any = False
+
+    for hit in hits:
+        meta = hit.get("metadata") or {}
+        if not any(
+            k in meta
+            for k in (
+                "firewall_mode",
+                "firewall_risk_score",
+                "firewall_is_suspicious",
+                "firewall_signals",
+            )
+        ):
+            continue
+        if not found_any and meta.get("firewall_mode"):
+            mode = str(meta["firewall_mode"])
+        found_any = True
+        max_risk = max(max_risk, float(meta.get("firewall_risk_score") or 0.0))
+        any_suspicious = any_suspicious or bool(
+            meta.get("firewall_is_suspicious", False)
+        )
+        raw_signals = meta.get("firewall_signals", "")
+        sig_items = (
+            [s.strip() for s in raw_signals.split(",") if s.strip() and s.strip().lower() != "none"]
+            if isinstance(raw_signals, str)
+            else ([str(s) for s in raw_signals if s] if isinstance(raw_signals, list) else [])
+        )
+        for sig in sig_items:
+            if sig not in seen:
+                seen.add(sig)
+                signals.append(sig)
+
+    return FirewallReport(
+        mode=mode,
+        risk_score=max_risk,
+        is_suspicious=any_suspicious,
+        signals=signals,
+    )
 
 
 def get_pipeline(
@@ -102,9 +166,17 @@ def ingest_document(req: IngestRequest, x_gemini_api_key: str | None = Header(No
     if not req.markdown or not req.markdown.strip():
         raise HTTPException(status_code=400, detail="Markdown content cannot be empty.")
 
+    fw_mode = str(req.firewall_mode or "sanitize").strip().lower()
+    if fw_mode not in VALID_FIREWALL_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid firewall_mode: {req.firewall_mode!r}. Expected one of {VALID_FIREWALL_MODES}.",
+        )
+
     try:
-        chroma_manager.set_api_key(x_gemini_api_key)
-        chroma_manager.prefer_local = req.prefer_local
+        clean_markdown, fw_report = AgentContextFirewall(mode=fw_mode).process_text(
+            req.markdown
+        )
 
         meta = dict(req.metadata or {})
         source_name = (
@@ -113,8 +185,12 @@ def ingest_document(req: IngestRequest, x_gemini_api_key: str | None = Header(No
             or meta.get("title")
             or "document"
         )
-        doc_id = compute_document_id(req.markdown, str(source_name))
+        doc_id = compute_document_id(clean_markdown, str(source_name))
         meta["document_id"] = doc_id
+        meta["firewall_mode"] = fw_report.mode
+        meta["firewall_risk_score"] = float(fw_report.risk_score)
+        meta["firewall_is_suspicious"] = bool(fw_report.is_suspicious)
+        meta["firewall_signals"] = ",".join(fw_report.signals)
 
         kb_dir = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "KB"
@@ -129,21 +205,34 @@ def ingest_document(req: IngestRequest, x_gemini_api_key: str | None = Header(No
         physical_path = os.path.join(kb_dir, safe_filename)
 
         with open(physical_path, "w", encoding="utf-8") as f:
-            f.write(req.markdown)
+            f.write(clean_markdown)
 
         meta["physical_file"] = physical_path
 
         embedding_mode = chroma_manager.ingest_document(
             document_id=doc_id,
-            text=req.markdown,
+            text=clean_markdown,
             metadata=meta,
+            api_key=x_gemini_api_key,
+            prefer_local=req.prefer_local,
         )
         return {
             "status": "success",
             "document_id": doc_id,
             "physical_file": physical_path,
             "embedding_mode": embedding_mode,
+            "firewall": fw_report.model_dump(),
+            "_meta": build_provenance_meta(fw_report, source=str(source_name)),
         }
+    except PromptInjectionBlockedError as blocked:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": str(blocked),
+                "risk_score": blocked.risk_score,
+                "signals": blocked.signals,
+            },
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -200,15 +289,47 @@ def doctor_diagnostics():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/kb/search")
+def search_kb(req: SearchRequest, x_gemini_api_key: str | None = Header(None)):
+    if not req.query or not req.query.strip():
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+    n_results = max(1, min(20, int(req.n_results)))
+    try:
+        hits = chroma_manager.search_with_citations(
+            req.query, n_results=n_results, api_key=x_gemini_api_key
+        )
+        citations = [
+            {
+                "title": h["title"],
+                "source": h["source"],
+                "embedding_mode": h["embedding_mode"],
+            }
+            for h in hits
+        ]
+        fw_report = _aggregate_firewall_from_hits(hits)
+        return {
+            "query": req.query,
+            "results_count": len(hits),
+            "results": hits,
+            "citations": citations,
+            "_meta": build_provenance_meta(fw_report, source="goldpan_kb"),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/kb/chat")
 def chat_with_kb(req: ChatRequest, x_gemini_api_key: str | None = Header(None)):
     if not req.message or not req.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     try:
-        chroma_manager.set_api_key(x_gemini_api_key)
-
-        hits = chroma_manager.search_with_citations(req.message, n_results=4)
+        hits = chroma_manager.search_with_citations(
+            req.message, n_results=4, api_key=x_gemini_api_key
+        )
         relevant_chunks = [h["text"] for h in hits]
         citations = [
             {
@@ -469,4 +590,4 @@ def ocr_endpoint(file: UploadFile = File(...)):
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "version": "3.3.0"}
+    return {"status": "ok", "version": __version__}

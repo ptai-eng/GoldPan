@@ -578,6 +578,16 @@ class LegacyMiniLMEmbeddingFunction:
         return (vec / norm).astype(np.float32).tolist()
 
 
+def resolve_default_chroma_dir(persist_dir: str | Path | None = None) -> Path:
+    if persist_dir:
+        return Path(persist_dir)
+    env_dir = os.environ.get("GOLDPAN_CHROMA_DIR")
+    if env_dir:
+        return Path(env_dir)
+    # backend/goldpan/kb/onnx_embedder.py -> parents[2] == backend/
+    return Path(__file__).resolve().parents[2] / "chroma_data"
+
+
 def collect_doctor_diagnostics(
     persist_dir: str | None = None, device_override: str | None = None
 ) -> dict[str, Any]:
@@ -589,13 +599,7 @@ def collect_doctor_diagnostics(
     sample_vec = embedder.embed_query("Kiểm tra chẩn đoán hệ thống GoldPan AI v3.0")
     inference_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
-    resolved_dir = Path(
-        persist_dir
-        or os.environ.get(
-            "GOLDPAN_CHROMA_DIR",
-            Path(__file__).resolve().parents[3] / "chroma_data",
-        )
-    )
+    resolved_dir = resolve_default_chroma_dir(persist_dir)
     fts_db = resolved_dir / "goldpan_fts.db"
 
     v2_count = 0

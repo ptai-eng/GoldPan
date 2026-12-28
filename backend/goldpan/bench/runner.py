@@ -9,6 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from .. import __version__
 from ..firewall.context_firewall import AgentContextFirewall
 from ..kb.chroma_manager import ChromaManager
 from ..kb.onnx_embedder import select_onnx_providers
@@ -436,7 +437,7 @@ class GoldPanBenchRunner:
         track_a = self.run_track_a()
         track_c = self.run_track_c()
         return {
-            "version": "3.3.0",
+            "version": __version__,
             "track_b": track_b,
             "track_a": track_a,
             "track_c": track_c,

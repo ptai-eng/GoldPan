@@ -1,6 +1,7 @@
 """Dual-Mode Hybrid Knowledge Base Manager (Multilingual E5 v3 ONNX + SQLite FTS5 + Gemini 768d MRL)."""
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -21,7 +22,10 @@ from .fts_index import SQLiteFTS5Index
 from .onnx_embedder import (
     LegacyMiniLMEmbeddingFunction,
     MultilingualE5EmbeddingFunction,
+    resolve_default_chroma_dir,
 )
+
+logger = logging.getLogger(__name__)
 
 GEMINI_EMBEDDING_DIM = 768
 RRF_K = 60
@@ -112,13 +116,7 @@ class ChromaManager:
         embedding_model: str = "multilingual-e5-small",
         device_override: str | None = None,
     ) -> None:
-        resolved_dir = persist_directory or persist_dir
-        if resolved_dir is None:
-            base_dir = os.path.dirname(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            )
-            resolved_dir = os.path.join(base_dir, "chroma_data")
-
+        resolved_dir = resolve_default_chroma_dir(persist_directory or persist_dir)
         self.persist_directory = str(resolved_dir)
         self.persist_dir = self.persist_directory
         self.embedding_model = embedding_model
@@ -212,7 +210,7 @@ class ChromaManager:
             "needs_migration": needs_migration,
             "warning": (
                 f"Detected {v2_count} legacy v2 chunks in '{self.COLLECTION_V2_LEGACY}' while "
-                f"'{self.COLLECTION_V3}' is empty. Run `goldpan kb reindex` to migrate to Multilingual E5 v3."
+                f"'{self.COLLECTION_V3}' is empty. Run `goldpan reindex` to migrate to Multilingual E5 v3."
                 if needs_migration
                 else ""
             ),
@@ -222,13 +220,17 @@ class ChromaManager:
         self,
         texts: list[str],
         output_dimensionality: int = GEMINI_EMBEDDING_DIM,
+        api_key: str | None = None,
     ) -> list[list[float]]:
-        if not self.api_key:
+        effective_api_key = (
+            self.api_key if api_key is None else (api_key.strip() or None)
+        )
+        if not effective_api_key:
             raise ValueError("Gemini API Key is required for Cloud Embeddings.")
 
         import requests
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key={self.api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key={effective_api_key}"
 
         def embed_single(text: str, index: int):
             payload = {
@@ -321,13 +323,45 @@ class ChromaManager:
         document_id: str | None,
         text: str,
         metadata: dict | None = None,
+        *,
+        api_key: str | None = None,
+        prefer_local: bool | None = None,
     ) -> str:
         """
         Splits Markdown/Vietnamese text into hierarchical breadcrumb chunks and indexes into
         ChromaDB + SQLite FTS5. Returns the embedding mode used ('local_onnx' or 'gemini_api').
         """
+        mode, _ = self.ingest_document_with_count(
+            document_id=document_id,
+            text=text,
+            metadata=metadata,
+            api_key=api_key,
+            prefer_local=prefer_local,
+        )
+        return mode
+
+    def ingest_document_with_count(
+        self,
+        document_id: str | None,
+        text: str,
+        metadata: dict | None = None,
+        *,
+        api_key: str | None = None,
+        prefer_local: bool | None = None,
+    ) -> tuple[str, int]:
+        """
+        Splits Markdown/Vietnamese text into hierarchical breadcrumb chunks and indexes into
+        ChromaDB + SQLite FTS5. Returns (embedding_mode, chunk_count).
+        """
         if not text or not text.strip():
-            return "none"
+            return "none", 0
+
+        effective_api_key = (
+            self.api_key if api_key is None else (api_key.strip() or None)
+        )
+        effective_prefer_local = (
+            self.prefer_local if prefer_local is None else prefer_local
+        )
 
         norm_text, detected_enc = normalize_vietnamese_text(text)
         source_key = (
@@ -345,7 +379,7 @@ class ChromaManager:
             norm_text, source_name=str(source_key)
         )
         if not chunk_items:
-            return "none"
+            return "none", 0
 
         chunks = [item.text for item in chunk_items]
         ids = [f"{document_id}_chunk_{i}" for i in range(len(chunks))]
@@ -360,10 +394,12 @@ class ChromaManager:
                     c_meta[k] = v
             per_chunk_metas.append(c_meta)
 
-        if self.api_key and not self.prefer_local:
+        if effective_api_key and not effective_prefer_local:
             try:
                 embeddings = self._get_gemini_embeddings(
-                    chunks, output_dimensionality=GEMINI_EMBEDDING_DIM
+                    chunks,
+                    output_dimensionality=GEMINI_EMBEDDING_DIM,
+                    api_key=effective_api_key,
                 )
                 meta_with_mode = [
                     {**m, "embedding_mode": "gemini_api"} for m in per_chunk_metas
@@ -386,10 +422,11 @@ class ChromaManager:
                         for m in meta_with_mode
                     ]
                     self.fts_index.upsert_chunks(ids, chunks, fts_metas)
-                return "gemini_api"
+                return "gemini_api", len(chunks)
             except Exception as e:
-                print(
-                    f"[ChromaManager] Gemini embedding unavailable ({e}), falling back to Local ONNX."
+                logger.warning(
+                    "[ChromaManager] Gemini embedding unavailable (%s), falling back to Local ONNX.",
+                    e,
                 )
 
         meta_with_mode = [
@@ -414,7 +451,7 @@ class ChromaManager:
                 for m in meta_with_mode
             ]
             self.fts_index.upsert_chunks(ids, chunks, fts_metas)
-        return "local_onnx"
+        return "local_onnx", len(chunks)
 
     def add_document(
         self,
@@ -460,8 +497,10 @@ class ChromaManager:
         if extra_metadata:
             meta_in.update(extra_metadata)
         doc_id = compute_document_id(text, source_name)
-        self.ingest_document(document_id=doc_id, text=text, metadata=meta_in)
-        return len(self.chunker.chunk_document(text, source_name=source_name))
+        _, chunk_count = self.ingest_document_with_count(
+            document_id=doc_id, text=text, metadata=meta_in
+        )
+        return chunk_count
 
     def _compute_bm25_lexical_ranks(
         self, query: str, pool_chunks: dict[str, dict]
@@ -507,7 +546,13 @@ class ChromaManager:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [cid for _, cid in scored]
 
-    def search_with_citations(self, query: str, n_results: int = 3) -> list[dict]:
+    def search_with_citations(
+        self,
+        query: str,
+        n_results: int = 3,
+        *,
+        api_key: str | None = None,
+    ) -> list[dict]:
         """
         Searches across active Local E5 ONNX (384d), Gemini (768d), and persistent SQLite FTS5
         lexical index, fusing rankings via Reciprocal Rank Fusion (RRF, k=60).
@@ -515,6 +560,9 @@ class ChromaManager:
         if not query or not query.strip():
             return []
 
+        effective_api_key = (
+            self.api_key if api_key is None else (api_key.strip() or None)
+        )
         norm_query, _ = normalize_vietnamese_text(query.strip())
         pool_size = max(n_results * 4, 12)
 
@@ -580,15 +628,17 @@ class ChromaManager:
                         "metadata": meta or {},
                     }
         except Exception as e:
-            print(f"[ChromaManager] Local collection search warning: {e}")
+            logger.warning("[ChromaManager] Local collection search warning: %s", e)
 
         # 2. Query Gemini Cloud collection (768d MRL) if API key is configured
-        if self.api_key:
+        if effective_api_key:
             try:
                 cnt = self.gemini_collection.count()
                 if cnt > 0:
                     q_emb = self._get_gemini_embeddings(
-                        [norm_query], output_dimensionality=GEMINI_EMBEDDING_DIM
+                        [norm_query],
+                        output_dimensionality=GEMINI_EMBEDDING_DIM,
+                        api_key=effective_api_key,
                     )
                     res = self.gemini_collection.query(
                         query_embeddings=q_emb,
@@ -618,7 +668,9 @@ class ChromaManager:
                             "metadata": meta or {},
                         }
             except Exception as e:
-                print(f"[ChromaManager] Cloud collection search warning: {e}")
+                logger.warning(
+                    "[ChromaManager] Cloud collection search warning: %s", e
+                )
 
         # 3. Query Persistent SQLite FTS5 Lexical Index (if v3 enabled)
         if self.fts_index is not None:
@@ -649,7 +701,7 @@ class ChromaManager:
                     else:
                         candidates_by_id[key]["bm25_score"] = hit.get("bm25_score", 0.0)
             except Exception as e:
-                print(f"[ChromaManager] SQLite FTS5 search warning: {e}")
+                logger.warning("[ChromaManager] SQLite FTS5 search warning: %s", e)
 
         if not candidates_by_id:
             return []
@@ -922,35 +974,89 @@ class ChromaManager:
         }
 
     def audit_kb(self) -> dict[str, Any]:
-        """Scan all chunks currently in the Knowledge Base using AgentContextFirewall(mode='audit')."""
+        """Scan all chunks across present Knowledge Base collections using AgentContextFirewall(mode='audit')."""
         firewall = AgentContextFirewall(mode="audit")
-        data = self.local_collection.get(include=["documents", "metadatas"])
-        ids = data.get("ids") or []
-        docs = data.get("documents") or []
-        metas = data.get("metadatas") or [{}] * len(docs)
+        raw_collections: list[tuple[str, Any]] = [
+            (self.collection_name, self.local_collection),
+            (self.COLLECTION_GEMINI, self.gemini_collection),
+        ]
+        if self.legacy_collection is not None:
+            raw_legacy_name = getattr(self.legacy_collection, "name", None)
+            legacy_name = (
+                raw_legacy_name
+                if isinstance(raw_legacy_name, str) and raw_legacy_name
+                else "goldpan_kb"
+            )
+            raw_collections.append((legacy_name, self.legacy_collection))
 
+        seen_names: set[str] = set()
+        collections_to_scan: list[tuple[str, Any]] = []
+        for fallback_name, col in raw_collections:
+            if col is None:
+                continue
+            raw_name = getattr(col, "name", None)
+            col_name = (
+                raw_name if isinstance(raw_name, str) and raw_name else fallback_name
+            )
+            if col_name in seen_names:
+                continue
+            seen_names.add(col_name)
+            collections_to_scan.append((col_name, col))
+
+        collections_scanned: dict[str, int] = {}
+        residual_unknowns: list[str] = []
         findings: list[dict[str, Any]] = []
-        for cid, doc_text, meta in zip(ids, docs, metas):
-            _, report = firewall.process_text(doc_text or "")
-            if report.is_suspicious:
-                findings.append(
-                    {
-                        "chunk_id": cid,
-                        "source": (meta or {}).get("source_url")
-                        or (meta or {}).get("file_path")
-                        or (meta or {}).get("source")
-                        or "unknown",
-                        "risk_score": report.risk_score,
-                        "signals": report.signals,
-                    }
+        total_scanned = 0
+
+        for col_name, col in collections_to_scan:
+            try:
+                data = col.get(include=["documents", "metadatas"])
+            except Exception as e:
+                logger.warning(
+                    "[ChromaManager] Failed to scan collection '%s' during audit: %s",
+                    col_name,
+                    e,
                 )
+                residual_unknowns.append(
+                    f"Failed to scan collection '{col_name}': {e}"
+                )
+                continue
+
+            ids = data.get("ids") or []
+            docs = data.get("documents") or []
+            metas = data.get("metadatas") or [{}] * len(docs)
+            collections_scanned[col_name] = len(ids)
+            total_scanned += len(ids)
+
+            for cid, doc_text, meta in zip(ids, docs, metas, strict=False):
+                _, report = firewall.process_text(doc_text or "")
+                if report.is_suspicious:
+                    findings.append(
+                        {
+                            "collection": col_name,
+                            "chunk_id": cid,
+                            "source": (meta or {}).get("source_url")
+                            or (meta or {}).get("file_path")
+                            or (meta or {}).get("source")
+                            or "unknown",
+                            "risk_score": report.risk_score,
+                            "signals": report.signals,
+                        }
+                    )
 
         return {
             "collection": self.collection_name,
-            "total_chunks_scanned": len(ids),
+            "total_chunks_scanned": total_scanned,
             "suspicious_chunks_count": len(findings),
             "status": "clean" if not findings else "suspicious_items_detected",
             "findings": findings,
+            "collections_scanned": collections_scanned,
+            "coverage": {
+                "completeness": "complete" if not residual_unknowns else "partial",
+                "collections_scanned_count": len(collections_scanned),
+                "collections_attempted_count": len(collections_to_scan),
+            },
+            "residual_unknowns": residual_unknowns,
         }
 
     def count(self) -> int:
