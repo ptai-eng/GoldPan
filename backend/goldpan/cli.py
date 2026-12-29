@@ -236,12 +236,14 @@ def kb_list_cmd(
     table.add_column("Document ID", style="cyan")
     table.add_column("Title", style="bold white")
     table.add_column("Source", style="dim")
+    table.add_column("Chunks", style="magenta", justify="right")
     table.add_column("Embedding Mode", style="yellow")
     for d in docs:
         table.add_row(
             str(d.get("id")),
             str(d.get("title")),
             str(d.get("source")),
+            str(d.get("chunk_count", 0)),
             str(d.get("embedding_mode")),
         )
     console.print(table)
@@ -553,7 +555,7 @@ def bench_cmd(
         False, "--json", help="Emit raw JSON results to stdout."
     ),
 ) -> None:
-    """Run GoldPan Bench (Track A Firewall Security + Track B Multilingual Retrieval with 95% Wilson CIs)."""
+    """Run GoldPan Bench (Quad-Track: Firewall, Multilingual Retrieval, Repo Firewall, MCP Ergonomics)."""
     runner = GoldPanBenchRunner()
     results = runner.run_all(device_override=device)
     md_report = runner.format_markdown_report(results)
@@ -608,6 +610,33 @@ def bench_cmd(
             if tc_fpr > 0.00:
                 failures.append(
                     f"Track C Hard-Negative FPR gate failed: {tc_fpr:.3f} > 0.00"
+                )
+
+        td = results.get("track_d")
+        if td:
+            if td["token_reduction_ratio"] < 0.60:
+                failures.append(
+                    f"Track D token reduction gate failed: {td['token_reduction_ratio']:.4f} < 0.60"
+                )
+            if td["evidence_misses"] != 0:
+                failures.append(
+                    f"Track D evidence misses gate failed: {td['evidence_misses']} != 0"
+                )
+            if td["contract_failures"] != 0:
+                failures.append(
+                    f"Track D contract failures gate failed: {td['contract_failures']} != 0"
+                )
+            if td["roots_escapes_allowed"] != 0:
+                failures.append(
+                    f"Track D roots escapes allowed gate failed: {td['roots_escapes_allowed']} != 0"
+                )
+            if td["roots_false_rejects"] != 0:
+                failures.append(
+                    f"Track D roots false rejects gate failed: {td['roots_false_rejects']} != 0"
+                )
+            if td["median_latency_ms"] >= 500.0:
+                failures.append(
+                    f"Track D median latency gate failed: {td['median_latency_ms']:.2f} ms >= 500.0 ms"
                 )
 
         if failures:

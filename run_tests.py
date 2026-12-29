@@ -798,17 +798,25 @@ def test_pillar_c_goldpan_bench_and_ci_gate():
     assert ta["hard_negative_fpr"] == 0.0
     assert ta["hard_negative_preservation_rate"] == 1.0
 
+    assert "track_d" in results, "Expected Track D MCP ergonomics results"
+    td = results["track_d"]
+    assert td["evidence_misses"] == 0, f"Track D evidence misses: {td}"
+    assert td["contract_failures"] == 0, f"Track D contract failures: {td}"
+    assert td["roots_escapes_allowed"] == 0, f"Track D roots escapes allowed: {td}"
+    assert td["roots_false_rejects"] == 0, f"Track D roots false rejects: {td}"
+
     cli_runner = CliRunner()
-    out_md = Path(ROOT_DIR) / "BENCHMARK_REPORT.md"
-    bench_cli = cli_runner.invoke(
-        cli_app, ["bench", "--ci-gate", "--output-md", str(out_md)]
-    )
-    assert bench_cli.exit_code == 0, (
-        f"goldpan bench --ci-gate failed: {bench_cli.stdout}"
-    )
-    assert out_md.exists()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_report_dir:
+        out_md = Path(tmp_report_dir) / "BENCHMARK_REPORT.md"
+        bench_cli = cli_runner.invoke(
+            cli_app, ["bench", "--ci-gate", "--output-md", str(out_md)]
+        )
+        assert bench_cli.exit_code == 0, (
+            f"goldpan bench --ci-gate failed: {bench_cli.stdout}"
+        )
+        assert out_md.exists()
     print(
-        "[PASS] Pillar C GoldPan Bench & `--ci-gate` verified (BENCHMARK_REPORT.md generated)\n"
+        "[PASS] Pillar C GoldPan Bench & `--ci-gate` verified (temp BENCHMARK_REPORT.md generated)\n"
     )
 
 

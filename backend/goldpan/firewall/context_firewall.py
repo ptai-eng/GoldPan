@@ -247,24 +247,30 @@ class AgentContextFirewall:
 
         return cleaned_html, report
 
-    def inspect_pdf_stealth(
+    def inspect_pdf_stealth_pages(
         self, file_path: str | Path
-    ) -> tuple[str | None, FirewallReport]:
-        """Inspect PDF character attributes via `pdfplumber` for `<1pt`, white-on-white, or off-page text."""
+    ) -> tuple[list[str], FirewallReport, int]:
+        """Collect per-page clean text, stealth hidden-text findings, and total_pages in a single pass.
+
+        Uses ``pdfplumber`` for character-level attribute inspection (``<1pt``, white-on-white,
+        off-page coordinates) with a ``pypdfium2`` textpage fallback if ``pdfplumber`` fails.
+        """
         signals: list[str] = []
         sanitized_count = 0
-        visible_pages: list[str] = []
+        pages_text: list[str] = []
+        total_pages = 0
+        pdfplumber_ok = False
 
         try:
             import pdfplumber
 
             with pdfplumber.open(str(file_path)) as pdf:
+                total_pages = len(pdf.pages)
                 for page in pdf.pages:
                     chars = page.chars or []
                     if not chars:
                         page_txt = page.extract_text() or ""
-                        if page_txt.strip():
-                            visible_pages.append(page_txt)
+                        pages_text.append(page_txt.strip())
                         continue
 
                     clean_chars: list[str] = []
@@ -299,14 +305,40 @@ class AgentContextFirewall:
                         else:
                             clean_chars.append(txt)
 
-                    reconstructed = "".join(clean_chars).strip()
-                    if reconstructed:
-                        visible_pages.append(reconstructed)
+                    pages_text.append("".join(clean_chars).strip())
+                pdfplumber_ok = True
         except Exception:
-            return None, FirewallReport(mode=self.mode)
+            pages_text = []
+            signals = []
+            sanitized_count = 0
+            total_pages = 0
+
+        if not pdfplumber_ok:
+            try:
+                import pypdfium2 as pdfium
+
+                with pdfium.PdfDocument(str(file_path)) as pdf:
+                    total_pages = len(pdf)
+                    for idx in range(total_pages):
+                        page = pdf[idx]
+                        textpage = page.get_textpage()
+                        try:
+                            txt = textpage.get_text_range() or ""
+                        finally:
+                            try:
+                                textpage.close()
+                            except Exception:
+                                pass
+                            try:
+                                page.close()
+                            except Exception:
+                                pass
+                        pages_text.append(txt.strip())
+            except Exception:
+                return [], FirewallReport(mode=self.mode), 0
 
         if not signals:
-            return None, FirewallReport(mode=self.mode)
+            return pages_text, FirewallReport(mode=self.mode), total_pages
 
         risk_score = 0.85
         report = FirewallReport(
@@ -323,6 +355,16 @@ class AgentContextFirewall:
                 risk_score=risk_score,
                 signals=signals,
             )
+        return pages_text, report, total_pages
+
+    def inspect_pdf_stealth(
+        self, file_path: str | Path
+    ) -> tuple[str | None, FirewallReport]:
+        """Inspect PDF character attributes via `pdfplumber` for `<1pt`, white-on-white, or off-page text."""
+        pages_text, report, _ = self.inspect_pdf_stealth_pages(file_path)
+        if not report.signals:
+            return None, FirewallReport(mode=self.mode)
+        visible_pages = [p for p in pages_text if p]
         return "\n\n".join(visible_pages), report
 
     def inspect_docx_vanish(
@@ -402,13 +444,22 @@ class AgentContextFirewall:
         risk_score = prior_report.risk_score if prior_report else 0.0
 
         if not text:
-            return "", FirewallReport(
+            is_suspicious = len(signals) > 0 or risk_score >= 0.7
+            report = FirewallReport(
                 mode=self.mode,
-                risk_score=risk_score,
-                is_suspicious=len(signals) > 0,
+                risk_score=round(min(1.0, risk_score), 4),
+                is_suspicious=is_suspicious,
                 sanitized_count=sanitized_count,
                 signals=signals,
+                untrusted_content=True,
             )
+            if prior_report is not None and self.mode == "strict" and is_suspicious:
+                raise PromptInjectionBlockedError(
+                    f"Blocked prompt injection payload in strict mode (signals={signals}, risk_score={report.risk_score})",
+                    risk_score=report.risk_score,
+                    signals=signals,
+                )
+            return "", report
 
         out = text
 

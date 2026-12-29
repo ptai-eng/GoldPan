@@ -96,7 +96,7 @@ def test_mcp_stdio_zero_stdout_pollution(tmp_path: Path) -> None:
 
     assert set(by_id) == {1, 2, 3, 4}
     assert by_id[1]["result"]["serverInfo"]["name"] == "goldpan-mcp"
-    assert len(by_id[2]["result"]["tools"]) == 9
+    assert len(by_id[2]["result"]["tools"]) == 11
     assert "content" in by_id[3]["result"]
     assert by_id[4]["error"]["code"] == -32002
 

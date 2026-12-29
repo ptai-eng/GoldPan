@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import socket
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -60,10 +61,13 @@ class HybridWebExtractor:
         use_playwright_fallback: bool = True,
         firewall_mode: str = "sanitize",
         allow_private_hosts: bool = False,
+        progress_callback: Callable[[float, float | None, str | None], None]
+        | None = None,
     ) -> None:
         self.use_playwright_fallback = use_playwright_fallback
         self.firewall_mode = firewall_mode
         self.allow_private_hosts = allow_private_hosts
+        self.progress_callback = progress_callback
         self.firewall = AgentContextFirewall(mode=firewall_mode)
 
     def _allow_private_urls(self) -> bool:
@@ -181,10 +185,17 @@ class HybridWebExtractor:
 
     def extract(self, url: str) -> RawContent:
         url = self._validate_url(url)
+        cb = self.progress_callback
+        check_cancelled = getattr(cb, "check_cancelled", None)
+        if callable(check_cancelled):
+            check_cancelled()
 
         yt_id = self._extract_youtube_id(url)
         if yt_id:
-            return self._extract_youtube(url, yt_id)
+            yt_res = self._extract_youtube(url, yt_id)
+            if cb is not None:
+                cb(4.0, 4.0, "YouTube transcript extraction complete")
+            return yt_res
 
         if "github.com" in url and "/blob/" in url:
             url = url.replace("github.com", "raw.githubusercontent.com").replace(
@@ -194,6 +205,7 @@ class HybridWebExtractor:
         html = ""
         soup = None
         computed_hidden_stripped = 0
+        pw_used = False
 
         try:
             response = self._safe_http_get(url, headers=DEFAULT_HEADERS, timeout=12)
@@ -201,28 +213,47 @@ class HybridWebExtractor:
             html = response.text
             soup = BeautifulSoup(html, "html.parser")
             text_len = len(soup.get_text(strip=True))
+            if cb is not None:
+                cb(1.0, 4.0, "HTTP fetch complete")
 
             if text_len < 500 and self.use_playwright_fallback:
+                if callable(check_cancelled):
+                    check_cancelled()
                 pw_html, stripped = self._extract_with_playwright(url)
                 if pw_html:
+                    pw_used = True
                     html = pw_html
                     computed_hidden_stripped += stripped
                     soup = BeautifulSoup(html, "html.parser")
+                if cb is not None:
+                    cb(2.0, 4.0, "Playwright fallback complete")
         except ValueError:
             raise
         except Exception as req_err:
+            if cb is not None:
+                cb(1.0, 4.0, "HTTP fetch failed; attempting Playwright fallback")
             if self.use_playwright_fallback:
+                if callable(check_cancelled):
+                    check_cancelled()
                 pw_html, stripped = self._extract_with_playwright(url)
                 if not pw_html:
                     raise req_err
+                pw_used = True
                 html = pw_html
                 computed_hidden_stripped += stripped
                 soup = BeautifulSoup(html, "html.parser")
+                if cb is not None:
+                    cb(2.0, 4.0, "Playwright fallback complete")
             else:
                 raise req_err
 
         # Step 1.5: Agent Context Firewall HTML/CSS DOM sanitization BEFORE Trafilatura
+        _ = pw_used
+        if callable(check_cancelled):
+            check_cancelled()
         cleaned_html, fw_report = self.firewall.process_html(html)
+        if cb is not None:
+            cb(3.0, 4.0, "DOM style firewall complete")
         if computed_hidden_stripped > 0:
             fw_report.sanitized_count += computed_hidden_stripped
             if "playwright_computed_css_hidden" not in fw_report.signals:
@@ -269,6 +300,9 @@ class HybridWebExtractor:
 
         if not extracted_text or not extracted_text.strip():
             raise ValueError(f"No readable text content could be extracted from {url}")
+
+        if cb is not None:
+            cb(4.0, 4.0, "Trafilatura extraction complete")
 
         title = url
         if soup is not None and soup.title and soup.title.string:

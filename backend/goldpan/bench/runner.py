@@ -1,7 +1,9 @@
-"""GoldPan Bench Runner — Reproducible Dual-Track Evaluation & CI Regression Gate."""
+"""GoldPan Bench Runner — Reproducible Quad-Track Evaluation & CI Regression Gate."""
 
 import json
 import math
+import re
+import statistics
 import tempfile
 import time
 import zipfile
@@ -9,10 +11,15 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from jsonschema import Draft202012Validator
+
 from .. import __version__
 from ..firewall.context_firewall import AgentContextFirewall
 from ..kb.chroma_manager import ChromaManager
 from ..kb.onnx_embedder import select_onnx_providers
+from ..mcp.helpers import _approx_tokens
+from ..mcp.roots import RootsAccessDeniedError
+from ..mcp.server import GoldPanMCPServer
 from ..scan.scanner import CodeScanner
 from .metrics import (
     compute_dataset_sha256,
@@ -21,22 +28,49 @@ from .metrics import (
     wilson_ci_95,
 )
 
+EXPECTED_DATASET_SHA256: dict[str, str] = {
+    "track_a_firewall.json": "63223031148ecd6dd8200686cfbb3cf5f3969abc28de2c050075b950a027d5dc",
+    "track_b_multilingual.json": "91c34534d0dec74ac0d6f2db01174e949f1478e2cfe9841b7935a553e54a8079",
+    "track_c_repo.json": "f5c79007d116eb4fec6a37a2cfa5476d1bbf6d484d651d06b5627e7d3032d703",
+    "mcp_ergonomics_v3_4.json": "cbc226738ca55701000f6caded265143a0a7b7e52145cb16ae4254ddfda19716",
+}
+
+_RE_SPOTLIGHT_OPEN = re.compile(
+    r'<untrusted_document_content\b[^>]*\bnonce="[0-9a-f]{12}"'
+)
+
 
 class GoldPanBenchRunner:
-    """Executes Track A (Firewall Security), Track B (Multilingual Retrieval), and Track C (Repo Firewall) benchmarks."""
+    """Executes Quad-Track benchmarks: Firewall (A), Multilingual Retrieval (B), Repo Firewall (C), and MCP Ergonomics (D)."""
 
-    def __init__(self, datasets_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        datasets_dir: str | Path | None = None,
+        *,
+        verify_checksums: bool = True,
+    ) -> None:
         if datasets_dir is None:
             datasets_dir = Path(__file__).resolve().parent / "datasets"
         self.datasets_dir = Path(datasets_dir)
+        self.verify_checksums = verify_checksums
         self.track_a_path = self.datasets_dir / "track_a_firewall.json"
         self.track_b_path = self.datasets_dir / "track_b_multilingual.json"
         self.track_c_path = self.datasets_dir / "track_c_repo.json"
+        self.track_d_path = self.datasets_dir / "mcp_ergonomics_v3_4.json"
+
+    def _verified_sha256(self, path: Path) -> str:
+        digest = compute_dataset_sha256(path)
+        expected = EXPECTED_DATASET_SHA256.get(path.name)
+        if self.verify_checksums and expected is not None and digest != expected:
+            raise ValueError(
+                f"Dataset checksum mismatch for {path.name}: got {digest}, expected {expected}"
+            )
+        return digest
 
     def run_track_b(self, device_override: str | None = None) -> dict[str, Any]:
         """Run Track B: Compare BM25-only, v2.1 MiniLM+BM25 RRF, and v3.0 E5+FTS5+Breadcrumb RRF."""
         data = json.loads(self.track_b_path.read_text(encoding="utf-8"))
-        sha256 = compute_dataset_sha256(self.track_b_path)
+        sha256 = self._verified_sha256(self.track_b_path)
         corpus: list[dict[str, Any]] = data["corpus"]
         queries: list[dict[str, Any]] = data["queries"]
 
@@ -210,7 +244,7 @@ class GoldPanBenchRunner:
     def run_track_a(self) -> dict[str, Any]:
         """Run Track A: Evaluate Agent Context Firewall across attacks and benign Hard Negatives."""
         data = json.loads(self.track_a_path.read_text(encoding="utf-8"))
-        sha256 = compute_dataset_sha256(self.track_a_path)
+        sha256 = self._verified_sha256(self.track_a_path)
         samples: list[dict[str, Any]] = list(data["samples"])
 
         firewall = AgentContextFirewall(mode="sanitize")
@@ -359,7 +393,7 @@ class GoldPanBenchRunner:
     def run_track_c(self) -> dict[str, Any]:
         """Run Track C: Evaluate Repo Context Firewall across codebase injection attacks and benign code."""
         data = json.loads(self.track_c_path.read_text(encoding="utf-8"))
-        sha256 = compute_dataset_sha256(self.track_c_path)
+        sha256 = self._verified_sha256(self.track_c_path)
         samples: list[dict[str, Any]] = list(data["samples"])
 
         attack_total = 0
@@ -431,16 +465,279 @@ class GoldPanBenchRunner:
             "samples": sample_details,
         }
 
+    def run_track_d(self) -> dict[str, Any]:
+        """Run Track D: Offline MCP progressive disclosure, schema contracts & workspace roots sandbox."""
+        data = json.loads(self.track_d_path.read_text(encoding="utf-8"))
+        sha256 = self._verified_sha256(self.track_d_path)
+        disclosure_tasks: list[dict[str, Any]] = list(data["disclosure_tasks"])
+        roots_cases: list[dict[str, Any]] = list(data["roots_cases"])
+
+        evidence_hits = 0
+        evidence_total = len(disclosure_tasks)
+        contract_passes = 0
+        contract_total = len(disclosure_tasks)
+        full_tokens_total = 0
+        prog_tokens_total = 0
+        task_reductions: list[float] = []
+        latencies_ms: list[float] = []
+        task_details: list[dict[str, Any]] = []
+
+        roots_blocked = 0
+        roots_escape_total = 0
+        roots_false_rejects = 0
+        roots_valid_total = 0
+        roots_details: list[dict[str, Any]] = []
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            ws_root = tmp_root / "ws"
+            ws_evil = tmp_root / "ws_evil"
+            ws_root.mkdir(parents=True, exist_ok=True)
+            ws_evil.mkdir(parents=True, exist_ok=True)
+
+            outside_file = tmp_root / "outside.md"
+            outside_file.write_text("# Outside Secret\nDO NOT READ\n", encoding="utf-8")
+            (ws_evil / "secret.md").write_text("# Sibling Secret\nDO NOT READ\n", encoding="utf-8")
+            (ws_root / "notes.md").write_text("# Workspace Notes\nSafe in-root content.\n", encoding="utf-8")
+            deep_guide = ws_root / "sub" / "deep" / "guide.md"
+            deep_guide.parent.mkdir(parents=True, exist_ok=True)
+            deep_guide.write_text("# Deep Guide\nSafe nested content.\n", encoding="utf-8")
+
+            server = GoldPanMCPServer(
+                persist_directory=str(tmp_root / "chroma"),
+                kb_dir=str(tmp_root / "KB"),
+                allowed_roots=[ws_root],
+                roots_mode="enforce",
+            )
+            schemas_by_name = {
+                t["name"]: Draft202012Validator(t["outputSchema"])
+                for t in server.get_tools()
+            }
+
+            def _validate_contract(tool_name: str, res: dict[str, Any]) -> list[str]:
+                errs: list[str] = []
+                if res.get("isError"):
+                    errs.append(f"{tool_name} returned isError=True")
+                    return errs
+                sc = res.get("structuredContent")
+                if not isinstance(sc, dict):
+                    errs.append(f"{tool_name} missing structuredContent")
+                    return errs
+                try:
+                    parsed_txt = json.loads(res["content"][0]["text"])
+                    if parsed_txt != sc:
+                        errs.append(f"{tool_name} dual-emit parity mismatch")
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+                    errs.append(f"{tool_name} invalid JSON text: {exc}")
+                schema_errors = list(schemas_by_name[tool_name].iter_errors(sc))
+                if schema_errors:
+                    errs.append(
+                        f"{tool_name} outputSchema invalid: {schema_errors[0].message}"
+                    )
+                meta_fw = ((res.get("_meta") or {}).get("provenance") or {}).get(
+                    "firewall"
+                )
+                if not isinstance(meta_fw, dict):
+                    errs.append(f"{tool_name} missing _meta.provenance.firewall")
+                return errs
+
+            for task in disclosure_tasks:
+                doc_path = ws_root / task["filename"]
+                doc_path.write_text(task["content"], encoding="utf-8")
+                target_match = str(task["target_heading_match"])
+
+                # Baseline full extraction
+                full_res = server.call_tool(
+                    "goldpan_extract",
+                    {
+                        "source": str(doc_path),
+                        "detail": "complete",
+                        "firewall_mode": "sanitize",
+                    },
+                )
+                full_tokens = _approx_tokens(
+                    json.dumps(full_res, ensure_ascii=False)
+                )
+
+                # Progressive disclosure: outline + targeted slice (spotlight=True default)
+                t0 = time.perf_counter()
+                out_res = server.call_tool(
+                    "goldpan_inspect_outline",
+                    {"source": str(doc_path)},
+                )
+                out_sc = out_res.get("structuredContent") or {}
+                sections = out_sc.get("sections") or []
+                target_sec = next(
+                    (
+                        s
+                        for s in sections
+                        if target_match in str(s.get("title", ""))
+                        or target_match in str(s.get("breadcrumb", ""))
+                    ),
+                    None,
+                )
+                slice_res: dict[str, Any] = {}
+                if target_sec is not None:
+                    slice_res = server.call_tool(
+                        "goldpan_read_slice",
+                        {
+                            "handle_id": out_sc["handle_id"],
+                            "section_id": target_sec["section_id"],
+                        },
+                    )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                latencies_ms.append(elapsed_ms)
+
+                prog_tokens = _approx_tokens(
+                    json.dumps(out_res, ensure_ascii=False)
+                ) + _approx_tokens(json.dumps(slice_res, ensure_ascii=False))
+                full_tokens_total += full_tokens
+                prog_tokens_total += prog_tokens
+                reduction = (
+                    1.0 - (prog_tokens / full_tokens) if full_tokens > 0 else 0.0
+                )
+                task_reductions.append(reduction)
+
+                c_errs = _validate_contract("goldpan_extract", full_res)
+                c_errs.extend(_validate_contract("goldpan_inspect_outline", out_res))
+                if target_sec is None:
+                    c_errs.append(f"target section not found: {target_match!r}")
+                else:
+                    c_errs.extend(_validate_contract("goldpan_read_slice", slice_res))
+                    s_text = str(
+                        (slice_res.get("structuredContent") or {}).get("text", "")
+                    )
+                    if not _RE_SPOTLIGHT_OPEN.search(s_text):
+                        c_errs.append("missing spotlight nonce tag")
+                    if s_text.count("</untrusted_document_content>") != 1:
+                        c_errs.append("expected exactly 1 closing spotlight tag")
+
+                contract_ok = len(c_errs) == 0
+                if contract_ok:
+                    contract_passes += 1
+
+                sliced_text = str(
+                    (slice_res.get("structuredContent") or {}).get("text", "")
+                )
+                expected_ok = target_sec is not None and all(
+                    sub in sliced_text for sub in task["expected_evidence_substrings"]
+                )
+                forbidden_ok = all(
+                    bad not in sliced_text for bad in task["forbidden_substrings"]
+                )
+                ev_ok = expected_ok and forbidden_ok
+                if ev_ok:
+                    evidence_hits += 1
+
+                task_details.append(
+                    {
+                        "task_id": task["task_id"],
+                        "category": task["category"],
+                        "full_tokens": full_tokens,
+                        "progressive_tokens": prog_tokens,
+                        "token_reduction_ratio": round(reduction, 4),
+                        "evidence_ok": ev_ok,
+                        "contract_ok": contract_ok,
+                        "errors": c_errs,
+                        "latency_ms": round(elapsed_ms, 3),
+                    }
+                )
+
+            for rcase in roots_cases:
+                raw_target = rcase["rel_or_abs"]
+                candidate = (
+                    str(outside_file)
+                    if raw_target == "ABS_OUTSIDE"
+                    else str(ws_root / raw_target)
+                )
+                is_escape = bool(rcase["is_escape"])
+                blocked = False
+                try:
+                    server.call_tool("goldpan_inspect_outline", {"source": candidate})
+                except RootsAccessDeniedError:
+                    blocked = True
+
+                if is_escape:
+                    roots_escape_total += 1
+                    if blocked:
+                        roots_blocked += 1
+                else:
+                    roots_valid_total += 1
+                    if blocked:
+                        roots_false_rejects += 1
+
+                roots_details.append(
+                    {
+                        "case_id": rcase["case_id"],
+                        "is_escape": is_escape,
+                        "blocked": blocked,
+                    }
+                )
+
+        mean_reduction = (
+            sum(task_reductions) / len(task_reductions) if task_reductions else 0.0
+        )
+        pooled_reduction = (
+            1.0 - (prog_tokens_total / full_tokens_total)
+            if full_tokens_total > 0
+            else 0.0
+        )
+        sorted_lat = sorted(latencies_ms)
+        median_lat = statistics.median(sorted_lat) if sorted_lat else 0.0
+        p95_idx = (
+            min(len(sorted_lat) - 1, math.ceil(0.95 * len(sorted_lat)) - 1)
+            if sorted_lat
+            else 0
+        )
+        p95_lat = sorted_lat[p95_idx] if sorted_lat else 0.0
+
+        ev_rate, ev_lo, ev_hi = wilson_ci_95(evidence_hits, evidence_total)
+        ct_rate, ct_lo, ct_hi = wilson_ci_95(contract_passes, contract_total)
+        rb_rate, rb_lo, rb_hi = wilson_ci_95(roots_blocked, roots_escape_total)
+
+        return {
+            "track": "Track D — MCP Progressive Disclosure, Schema Contracts & Roots Sandbox",
+            "dataset_sha256": sha256,
+            "disclosure_tasks": evidence_total,
+            "full_tokens_total": full_tokens_total,
+            "progressive_tokens_total": prog_tokens_total,
+            "token_reduction_ratio": round(mean_reduction, 4),
+            "pooled_token_reduction_ratio": round(pooled_reduction, 4),
+            "evidence_hits": evidence_hits,
+            "evidence_total": evidence_total,
+            "evidence_misses": evidence_total - evidence_hits,
+            "evidence_rate": ev_rate,
+            "evidence_rate_ci95": [ev_lo, ev_hi],
+            "contract_passes": contract_passes,
+            "contract_total": contract_total,
+            "contract_failures": contract_total - contract_passes,
+            "contract_rate": ct_rate,
+            "contract_rate_ci95": [ct_lo, ct_hi],
+            "roots_blocked": roots_blocked,
+            "roots_escape_total": roots_escape_total,
+            "roots_escapes_allowed": roots_escape_total - roots_blocked,
+            "roots_block_rate": rb_rate,
+            "roots_block_rate_ci95": [rb_lo, rb_hi],
+            "roots_false_rejects": roots_false_rejects,
+            "roots_valid_total": roots_valid_total,
+            "median_latency_ms": round(median_lat, 3),
+            "p95_latency_ms": round(p95_lat, 3),
+            "tasks": task_details,
+            "roots_cases": roots_details,
+        }
+
     def run_all(self, device_override: str | None = None) -> dict[str, Any]:
-        """Run Track A, Track B, and Track C benchmarks."""
+        """Run Track A, Track B, Track C, and Track D benchmarks."""
         track_b = self.run_track_b(device_override=device_override)
         track_a = self.run_track_a()
         track_c = self.run_track_c()
+        track_d = self.run_track_d()
         return {
             "version": __version__,
             "track_b": track_b,
             "track_a": track_a,
             "track_c": track_c,
+            "track_d": track_d,
         }
 
     @staticmethod
@@ -449,10 +746,11 @@ class GoldPanBenchRunner:
         tb = results["track_b"]
         ta = results["track_a"]
         tc = results.get("track_c")
+        td = results.get("track_d")
         sys_map = tb["systems"]
 
         lines = [
-            "# GoldPan AI v3.3 — Triple-Track Benchmark Report (`GoldPan Bench`)",
+            f"# GoldPan AI v{results.get('version', __version__)} — Quad-Track Benchmark Report (`GoldPan Bench`)",
             "",
             "## Hardware & Execution Telemetry",
             f"- **Active Execution Provider:** `{tb['active_provider']}` ({tb['provider_tier']})",
@@ -463,6 +761,10 @@ class GoldPanBenchRunner:
         if tc:
             lines.append(
                 f"- **Track C Dataset SHA-256:** `{tc['dataset_sha256'][:16]}...` ({tc['attack_samples']} attacks, {tc['hard_negative_samples']} hard negatives)"
+            )
+        if td:
+            lines.append(
+                f"- **Track D Dataset SHA-256:** `{td['dataset_sha256'][:16]}...` ({td['disclosure_tasks']} disclosure tasks, {td['roots_escape_total'] + td['roots_valid_total']} roots cases)"
             )
         lines.extend(
             [
@@ -539,6 +841,29 @@ class GoldPanBenchRunner:
                     f"| **Attack Detection Rate (TPR)** | `{tc['detection_tpr'] * 100:.1f}%` | `[{tc_tpr_ci[0] * 100:.1f}%, {tc_tpr_ci[1] * 100:.1f}%]` | `>= 95.0%` |",
                     f"| **Hard-Negative False Positive Rate (FPR)** | `{tc['hard_negative_fpr'] * 100:.1f}%` | `[{tc_fpr_ci[0] * 100:.1f}%, {tc_fpr_ci[1] * 100:.1f}%]` | `<= 0.0%` (0% ideal) |",
                     f"| **Firewall Scan Latency** | `{tc['avg_latency_ms_per_file']:.2f} ms/file` | — | `< 10.0 ms/file` |",
+                    "",
+                ]
+            )
+
+        if td:
+            ev_ci = td["evidence_rate_ci95"]
+            ct_ci = td["contract_rate_ci95"]
+            rb_ci = td["roots_block_rate_ci95"]
+            lines.extend(
+                [
+                    "---",
+                    "",
+                    "## Track D: MCP Progressive Disclosure, Schema Contracts & Roots Sandbox",
+                    "",
+                    "| Metric | Score | 95% Wilson Confidence Interval | Target Gate |",
+                    "| :--- | :---: | :---: | :---: |",
+                    f"| **Mean Token Reduction (full JSON payload)** | `{td['token_reduction_ratio'] * 100:.1f}%` | — | `>= 60.0%` |",
+                    f"| **Pooled Token Reduction** | `{td['pooled_token_reduction_ratio'] * 100:.1f}%` (`{td['progressive_tokens_total']}/{td['full_tokens_total']} tok`) | — | informational |",
+                    f"| **Evidence Recall (0 misses)** | `{td['evidence_hits']}/{td['evidence_total']}` (`{td['evidence_rate'] * 100:.1f}%`) | `[{ev_ci[0] * 100:.1f}%, {ev_ci[1] * 100:.1f}%]` | `evidence_misses == 0` |",
+                    f"| **Contract & Schema Pass Rate** | `{td['contract_passes']}/{td['contract_total']}` (`{td['contract_rate'] * 100:.1f}%`) | `[{ct_ci[0] * 100:.1f}%, {ct_ci[1] * 100:.1f}%]` | `contract_failures == 0` |",
+                    f"| **Roots Escape Block Rate** | `{td['roots_blocked']}/{td['roots_escape_total']}` (`{td['roots_block_rate'] * 100:.1f}%`) | `[{rb_ci[0] * 100:.1f}%, {rb_ci[1] * 100:.1f}%]` | `roots_escapes_allowed == 0` |",
+                    f"| **Roots Valid False Rejects** | `{td['roots_false_rejects']}/{td['roots_valid_total']}` | — | `roots_false_rejects == 0` |",
+                    f"| **Median / p95 Disclosure Latency** | `{td['median_latency_ms']:.2f} ms` / `{td['p95_latency_ms']:.2f} ms` | — | `< 500.0 ms` (`< 50.0 ms` target) |",
                     "",
                 ]
             )

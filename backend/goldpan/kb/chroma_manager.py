@@ -18,7 +18,7 @@ import chromadb
 from ..filters.vn_encoding import fold_vietnamese_diacritics, normalize_vietnamese_text
 from ..firewall.context_firewall import AgentContextFirewall
 from .chunker import HierarchicalBreadcrumbChunker
-from .fts_index import SQLiteFTS5Index
+from .fts_index import SQLiteFTS5Index, normalize_filter_value
 from .onnx_embedder import (
     LegacyMiniLMEmbeddingFunction,
     MultilingualE5EmbeddingFunction,
@@ -88,6 +88,215 @@ def _sanitize_metadata(metadata: dict | None, document_id: str) -> dict:
         if isinstance(v, (str, int, float, bool)):
             clean[str(k)] = v
     return clean
+
+
+_ALLOWED_SEARCH_FILTERS = ("document_id", "source", "loai_van_ban", "so_hieu")
+
+
+def _normalize_search_filters(filters: dict[str, str] | None) -> dict[str, str]:
+    """Return a clean dict of active search filters with Unicode-exact uppercasing."""
+    if not filters:
+        return {}
+    out: dict[str, str] = {}
+    for key in _ALLOWED_SEARCH_FILTERS:
+        raw = filters.get(key)
+        if raw is None:
+            continue
+        val = str(raw).strip()
+        if not val:
+            continue
+        if key in ("loai_van_ban", "so_hieu"):
+            out[key] = normalize_filter_value(val)
+        else:
+            out[key] = val
+    return out
+
+
+def _build_chroma_where(norm_filters: dict[str, str]) -> dict[str, Any] | None:
+    """Build a ChromaDB 1.5.9-safe ``where`` clause (0->None, 1->bare dict, >=2->$and)."""
+    clauses: list[dict[str, Any]] = []
+    if "document_id" in norm_filters:
+        clauses.append({"document_id": norm_filters["document_id"]})
+    if "source" in norm_filters:
+        src = norm_filters["source"]
+        clauses.append(
+            {"$or": [{"source": src}, {"source_url": src}, {"file_path": src}]}
+        )
+    if "loai_van_ban" in norm_filters:
+        clauses.append({"loai_van_ban": norm_filters["loai_van_ban"]})
+    if "so_hieu" in norm_filters:
+        clauses.append({"so_hieu": norm_filters["so_hieu"]})
+    if not clauses:
+        return None
+    if len(clauses) == 1:
+        return clauses[0]
+    return {"$and": clauses}
+
+
+def _meta_matches_filters(
+    meta: dict[str, Any] | None, norm_filters: dict[str, str]
+) -> bool:
+    """Check whether chunk metadata satisfies all normalized search filters."""
+    m = meta or {}
+    if "document_id" in norm_filters:
+        if str(m.get("document_id") or "").strip() != norm_filters["document_id"]:
+            return False
+    if "source" in norm_filters:
+        target = norm_filters["source"]
+        candidates = {
+            str(m.get("source") or "").strip(),
+            str(m.get("source_url") or "").strip(),
+            str(m.get("file_path") or "").strip(),
+        }
+        if target not in candidates:
+            return False
+    for key in ("loai_van_ban", "so_hieu"):
+        if key in norm_filters:
+            raw = m.get(key)
+            if raw is None or not str(raw).strip():
+                return False
+            if normalize_filter_value(str(raw)) != norm_filters[key]:
+                return False
+    return True
+
+
+def _manual_l2_rank(
+    q_vec: list[float],
+    raw: dict[str, Any],
+    top_k: int,
+) -> tuple[list[str], list[str], list[dict[str, Any]], list[float]]:
+    r_ids = raw.get("ids") or []
+    r_docs = raw.get("documents") or []
+    r_metas = raw.get("metadatas") or []
+    r_embs = raw.get("embeddings")
+    if r_embs is None:
+        return [], [], [], []
+    scored: list[tuple[float, str, str, dict[str, Any]]] = []
+    for cid_i, doc_i, meta_i, emb_i in zip(r_ids, r_docs, r_metas, r_embs):
+        if emb_i is None:
+            continue
+        d_val = sum((float(a) - float(b)) ** 2 for a, b in zip(q_vec, emb_i))
+        scored.append((d_val, str(cid_i), str(doc_i), meta_i or {}))
+    scored.sort(key=lambda x: x[0])
+    scored = scored[: max(0, top_k)]
+    return (
+        [x[1] for x in scored],
+        [x[2] for x in scored],
+        [x[3] for x in scored],
+        [x[0] for x in scored],
+    )
+
+
+def _query_filtered_collection(
+    col: Any,
+    *,
+    q_vec: list[float],
+    pool_size: int,
+    norm_filters: dict[str, str],
+) -> tuple[list[str], list[str], list[dict[str, Any]], list[float]]:
+    """Query a Chroma collection with Unicode-exact legacy-safe metadata filtering."""
+    cnt = col.count()
+    if cnt == 0:
+        return [], [], [], []
+
+    if not norm_filters:
+        try:
+            res = col.query(
+                query_embeddings=[q_vec],
+                n_results=min(pool_size, cnt),
+                include=["documents", "metadatas", "distances"],
+            )
+            return (
+                list((res.get("ids") or [[]])[0]),
+                list((res.get("documents") or [[]])[0]),
+                list((res.get("metadatas") or [[]])[0]),
+                list((res.get("distances") or [[]])[0]),
+            )
+        except Exception:
+            raw = col.get(include=["documents", "metadatas", "embeddings"])
+            return _manual_l2_rank(q_vec, raw, min(pool_size, cnt))
+
+    has_unicode_filter = "loai_van_ban" in norm_filters or "so_hieu" in norm_filters
+    if has_unicode_filter:
+        doc_or_src = {
+            k: v for k, v in norm_filters.items() if k in ("document_id", "source")
+        }
+        doc_or_src_where = _build_chroma_where(doc_or_src)
+        get_kwargs: dict[str, Any] = {"include": ["metadatas"]}
+        if doc_or_src_where is not None:
+            get_kwargs["where"] = doc_or_src_where
+        raw_meta = col.get(**get_kwargs)
+        r_ids = raw_meta.get("ids") or []
+        r_metas = raw_meta.get("metadatas") or []
+
+        matched_ids: list[str] = []
+        all_exact_stored = True
+        for cid_i, meta_i in zip(r_ids, r_metas):
+            if _meta_matches_filters(meta_i, norm_filters):
+                matched_ids.append(str(cid_i))
+                m_dict = meta_i or {}
+                for k in ("loai_van_ban", "so_hieu"):
+                    if k in norm_filters and m_dict.get(k) != norm_filters[k]:
+                        all_exact_stored = False
+
+        if not matched_ids:
+            return [], [], [], []
+
+        if all_exact_stored:
+            full_where = _build_chroma_where(norm_filters)
+            top_k = min(pool_size, len(matched_ids))
+            try:
+                res = col.query(
+                    query_embeddings=[q_vec],
+                    where=full_where,
+                    n_results=top_k,
+                    include=["documents", "metadatas", "distances"],
+                )
+                return (
+                    list((res.get("ids") or [[]])[0]),
+                    list((res.get("documents") or [[]])[0]),
+                    list((res.get("metadatas") or [[]])[0]),
+                    list((res.get("distances") or [[]])[0]),
+                )
+            except Exception:
+                raw = col.get(
+                    where=full_where,
+                    include=["documents", "metadatas", "embeddings"],
+                )
+                return _manual_l2_rank(q_vec, raw, top_k)
+
+        # Legacy mixed-case metadata exists: rank strictly over matched_ids via L2.
+        raw = col.get(
+            ids=matched_ids,
+            include=["documents", "metadatas", "embeddings"],
+        )
+        return _manual_l2_rank(q_vec, raw, min(pool_size, len(matched_ids)))
+
+    full_where = _build_chroma_where(norm_filters)
+    pre = col.get(where=full_where, include=[])
+    filtered_cnt = len(pre.get("ids") or [])
+    if filtered_cnt == 0:
+        return [], [], [], []
+    top_k = min(pool_size, filtered_cnt)
+    try:
+        res = col.query(
+            query_embeddings=[q_vec],
+            where=full_where,
+            n_results=top_k,
+            include=["documents", "metadatas", "distances"],
+        )
+        return (
+            list((res.get("ids") or [[]])[0]),
+            list((res.get("documents") or [[]])[0]),
+            list((res.get("metadatas") or [[]])[0]),
+            list((res.get("distances") or [[]])[0]),
+        )
+    except Exception:
+        raw = col.get(
+            where=full_where,
+            include=["documents", "metadatas", "embeddings"],
+        )
+        return _manual_l2_rank(q_vec, raw, top_k)
 
 
 class ChromaManager:
@@ -385,6 +594,11 @@ class ChromaManager:
         ids = [f"{document_id}_chunk_{i}" for i in range(len(chunks))]
         base_meta = _sanitize_metadata(metadata, document_id)
         base_meta["detected_encoding"] = detected_enc
+        for filter_key in ("loai_van_ban", "so_hieu"):
+            if filter_key in base_meta and str(base_meta[filter_key]).strip():
+                base_meta[filter_key] = normalize_filter_value(
+                    str(base_meta[filter_key])
+                )
 
         per_chunk_metas: list[dict[str, Any]] = []
         for item in chunk_items:
@@ -392,6 +606,11 @@ class ChromaManager:
             for k, v in item.metadata.items():
                 if isinstance(v, (str, int, float, bool)) and k not in c_meta:
                     c_meta[k] = v
+            for filter_key in ("loai_van_ban", "so_hieu"):
+                if filter_key in c_meta and str(c_meta[filter_key]).strip():
+                    c_meta[filter_key] = normalize_filter_value(
+                        str(c_meta[filter_key])
+                    )
             per_chunk_metas.append(c_meta)
 
         if effective_api_key and not effective_prefer_local:
@@ -552,6 +771,7 @@ class ChromaManager:
         n_results: int = 3,
         *,
         api_key: str | None = None,
+        filters: dict[str, str] | None = None,
     ) -> list[dict]:
         """
         Searches across active Local E5 ONNX (384d), Gemini (768d), and persistent SQLite FTS5
@@ -564,6 +784,7 @@ class ChromaManager:
             self.api_key if api_key is None else (api_key.strip() or None)
         )
         norm_query, _ = normalize_vietnamese_text(query.strip())
+        norm_filters = _normalize_search_filters(filters)
         pool_size = max(n_results * 4, 12)
 
         candidates_by_id: dict[str, dict] = {}
@@ -573,59 +794,34 @@ class ChromaManager:
 
         # 1. Query Local ONNX collection (384d) using `query: ` prefix via embed_query
         try:
-            local_cnt = self.local_collection.count()
-            if local_cnt > 0:
+            if self.local_collection.count() > 0:
                 q_vec = self.local_ef.embed_query(norm_query)
-                try:
-                    res = self.local_collection.query(
-                        query_embeddings=[q_vec],
-                        n_results=min(pool_size, local_cnt),
-                        include=["documents", "metadatas", "distances"],
-                    )
-                    ids = (res.get("ids") or [[]])[0]
-                    docs = (res.get("documents") or [[]])[0]
-                    metas = (res.get("metadatas") or [[]])[0]
-                    dists = (res.get("distances") or [[]])[0]
-                except Exception:
-                    raw = self.local_collection.get(
-                        include=["documents", "metadatas", "embeddings"]
-                    )
-                    r_ids = raw.get("ids") or []
-                    r_docs = raw.get("documents") or []
-                    r_metas = raw.get("metadatas") or []
-                    r_embs = raw.get("embeddings") or []
-                    scored_local = []
-                    for cid_i, doc_i, meta_i, emb_i in zip(
-                        r_ids, r_docs, r_metas, r_embs
-                    ):
-                        d_val = sum(
-                            (float(a) - float(b)) ** 2 for a, b in zip(q_vec, emb_i)
-                        )
-                        scored_local.append((d_val, cid_i, doc_i, meta_i))
-                    scored_local.sort(key=lambda x: x[0])
-                    scored_local = scored_local[: min(pool_size, local_cnt)]
-                    ids = [x[1] for x in scored_local]
-                    docs = [x[2] for x in scored_local]
-                    metas = [x[3] for x in scored_local]
-                    dists = [x[0] for x in scored_local]
-
+                ids, docs, metas, dists = _query_filtered_collection(
+                    self.local_collection,
+                    q_vec=q_vec,
+                    pool_size=pool_size,
+                    norm_filters=norm_filters,
+                )
                 for cid, doc, meta, dist in zip(ids, docs, metas, dists):
+                    m = meta or {}
                     key = f"local::{cid}"
                     local_rank_order.append(key)
                     candidates_by_id[key] = {
                         "chunk_id": cid,
-                        "document_id": (meta or {}).get("document_id"),
+                        "document_id": m.get("document_id"),
+                        "chunk_index": m.get("chunk_index"),
+                        "breadcrumb": m.get("breadcrumb"),
+                        "loai_van_ban": m.get("loai_van_ban"),
+                        "so_hieu": m.get("so_hieu"),
                         "text": doc,
-                        "title": (meta or {}).get("title", "Unknown Document"),
-                        "source": (meta or {}).get("source_url")
-                        or (meta or {}).get("file_path")
-                        or (meta or {}).get("source")
+                        "title": m.get("title", "Unknown Document"),
+                        "source": m.get("source_url")
+                        or m.get("file_path")
+                        or m.get("source")
                         or "Local KB",
-                        "embedding_mode": (meta or {}).get(
-                            "embedding_mode", "local_onnx"
-                        ),
+                        "embedding_mode": m.get("embedding_mode", "local_onnx"),
                         "distance": float(dist) if dist is not None else 1.0,
-                        "metadata": meta or {},
+                        "metadata": m,
                     }
         except Exception as e:
             logger.warning("[ChromaManager] Local collection search warning: %s", e)
@@ -633,39 +829,38 @@ class ChromaManager:
         # 2. Query Gemini Cloud collection (768d MRL) if API key is configured
         if effective_api_key:
             try:
-                cnt = self.gemini_collection.count()
-                if cnt > 0:
+                if self.gemini_collection.count() > 0:
                     q_emb = self._get_gemini_embeddings(
                         [norm_query],
                         output_dimensionality=GEMINI_EMBEDDING_DIM,
                         api_key=effective_api_key,
                     )
-                    res = self.gemini_collection.query(
-                        query_embeddings=q_emb,
-                        n_results=min(pool_size, cnt),
-                        include=["documents", "metadatas", "distances"],
+                    ids, docs, metas, dists = _query_filtered_collection(
+                        self.gemini_collection,
+                        q_vec=q_emb[0],
+                        pool_size=pool_size,
+                        norm_filters=norm_filters,
                     )
-                    ids = (res.get("ids") or [[]])[0]
-                    docs = (res.get("documents") or [[]])[0]
-                    metas = (res.get("metadatas") or [[]])[0]
-                    dists = (res.get("distances") or [[]])[0]
                     for cid, doc, meta, dist in zip(ids, docs, metas, dists):
+                        m = meta or {}
                         key = f"gemini::{cid}"
                         gemini_rank_order.append(key)
                         candidates_by_id[key] = {
                             "chunk_id": cid,
-                            "document_id": (meta or {}).get("document_id"),
+                            "document_id": m.get("document_id"),
+                            "chunk_index": m.get("chunk_index"),
+                            "breadcrumb": m.get("breadcrumb"),
+                            "loai_van_ban": m.get("loai_van_ban"),
+                            "so_hieu": m.get("so_hieu"),
                             "text": doc,
-                            "title": (meta or {}).get("title", "Unknown Document"),
-                            "source": (meta or {}).get("source_url")
-                            or (meta or {}).get("file_path")
-                            or (meta or {}).get("source")
+                            "title": m.get("title", "Unknown Document"),
+                            "source": m.get("source_url")
+                            or m.get("file_path")
+                            or m.get("source")
                             or "Local KB",
-                            "embedding_mode": (meta or {}).get(
-                                "embedding_mode", "gemini_api"
-                            ),
+                            "embedding_mode": m.get("embedding_mode", "gemini_api"),
                             "distance": float(dist) if dist is not None else 1.0,
-                            "metadata": meta or {},
+                            "metadata": m,
                         }
             except Exception as e:
                 logger.warning(
@@ -675,7 +870,11 @@ class ChromaManager:
         # 3. Query Persistent SQLite FTS5 Lexical Index (if v3 enabled)
         if self.fts_index is not None:
             try:
-                fts_hits = self.fts_index.search_bm25(norm_query, limit=pool_size)
+                fts_hits = self.fts_index.search_bm25(
+                    norm_query,
+                    limit=pool_size,
+                    filters=norm_filters or None,
+                )
                 for hit in fts_hits:
                     cid = hit["id"]
                     meta = hit.get("metadata") or {}
@@ -687,6 +886,10 @@ class ChromaManager:
                         candidates_by_id[key] = {
                             "chunk_id": cid,
                             "document_id": meta.get("document_id"),
+                            "chunk_index": meta.get("chunk_index"),
+                            "breadcrumb": meta.get("breadcrumb"),
+                            "loai_van_ban": meta.get("loai_van_ban"),
+                            "so_hieu": meta.get("so_hieu"),
                             "text": hit["text"],
                             "title": meta.get("title", "Unknown Document"),
                             "source": meta.get("source_url")
@@ -884,8 +1087,9 @@ class ChromaManager:
         ]
 
     def get_all_documents(self) -> list[dict]:
-        """Lists all unique documents across Local ONNX and Gemini collections."""
+        """Lists all unique documents across Local ONNX and Gemini collections with chunk counts."""
         docs: dict[str, dict] = {}
+        seen_chunk_ids: dict[str, set[str]] = {}
         for col in (
             self.local_collection,
             self.gemini_collection,
@@ -893,13 +1097,19 @@ class ChromaManager:
         ):
             if col is None:
                 continue
+            col_name = str(getattr(col, "name", id(col)))
             try:
                 results = col.get(include=["metadatas"])
-                for meta in results.get("metadatas") or []:
+                metas = results.get("metadatas") or []
+                raw_ids = results.get("ids") or [
+                    f"{col_name}::{i}" for i in range(len(metas))
+                ]
+                for cid, meta in zip(raw_ids, metas):
                     if meta and "document_id" in meta:
-                        doc_id = meta["document_id"]
+                        doc_id = str(meta["document_id"])
+                        seen_chunk_ids.setdefault(doc_id, set()).add(str(cid))
                         if doc_id not in docs:
-                            docs[doc_id] = {
+                            entry: dict[str, Any] = {
                                 "id": doc_id,
                                 "title": meta.get("title", "Unknown Document"),
                                 "source": meta.get("source_url")
@@ -910,10 +1120,32 @@ class ChromaManager:
                                     "embedding_mode", "local_onnx"
                                 ),
                                 "physical_file": meta.get("physical_file"),
+                                "chunk_count": 0,
                             }
+                            if meta.get("loai_van_ban"):
+                                entry["loai_van_ban"] = meta["loai_van_ban"]
+                            if meta.get("so_hieu"):
+                                entry["so_hieu"] = meta["so_hieu"]
+                            docs[doc_id] = entry
+                        else:
+                            if (
+                                "loai_van_ban" not in docs[doc_id]
+                                and meta.get("loai_van_ban")
+                            ):
+                                docs[doc_id]["loai_van_ban"] = meta["loai_van_ban"]
+                            if (
+                                "so_hieu" not in docs[doc_id]
+                                and meta.get("so_hieu")
+                            ):
+                                docs[doc_id]["so_hieu"] = meta["so_hieu"]
             except Exception:
                 continue
-        return list(docs.values())
+        for doc_id, entry in docs.items():
+            entry["chunk_count"] = len(seen_chunk_ids.get(doc_id, set()))
+        return sorted(
+            docs.values(),
+            key=lambda d: (str(d.get("title", "")).lower(), str(d.get("id", ""))),
+        )
 
     def delete_document(self, document_id: str) -> None:
         """Deletes a document by ID across all Chroma collections and persistent SQLite FTS5."""

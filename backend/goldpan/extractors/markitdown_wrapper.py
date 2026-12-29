@@ -1,4 +1,5 @@
 import os
+from collections.abc import Callable
 
 from bs4 import BeautifulSoup
 from markitdown import DocumentConverter, DocumentConverterResult, MarkItDown
@@ -134,11 +135,14 @@ class MarkItDownExtractor:
         api_key: str | None = None,
         firewall_mode: str = "sanitize",
         enable_ocr: bool = True,
+        progress_callback: Callable[[float, float | None, str | None], None]
+        | None = None,
     ) -> None:
         self.md_client = MarkItDown()
         self.api_key = api_key
         self.firewall_mode = firewall_mode
         self.enable_ocr = enable_ocr
+        self.progress_callback = progress_callback
         self.firewall = AgentContextFirewall(mode=firewall_mode)
         self.ocr_engine = VietnameseOfflineOCR(firewall_mode=firewall_mode)
         self.multimodal_converter = GeminiMultimodalConverter(
@@ -166,7 +170,9 @@ class MarkItDownExtractor:
             if self.enable_ocr:
                 is_scanned, scanned_indices, total_pages = is_scanned_pdf(source)
                 if is_scanned:
-                    ocr_res = self.ocr_engine.extract_from_pdf(source)
+                    ocr_res = self.ocr_engine.extract_from_pdf(
+                        source, progress_callback=self.progress_callback
+                    )
                     fw_meta["ocr"] = {
                         "backend": ocr_res.backend,
                         "avg_confidence": ocr_res.avg_confidence,

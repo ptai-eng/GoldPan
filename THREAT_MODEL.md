@@ -1,4 +1,4 @@
-# GoldPan AI v3.3.1 — Agent Context Firewall Threat Model
+# GoldPan AI v3.4.0 — Agent Context Firewall Threat Model
 
 ## 1. Purpose & Security Boundary
 
@@ -10,7 +10,7 @@ The **Agent Context Firewall** (`backend/goldpan/firewall/context_firewall.py`) 
 
 ## 2. In-Scope Attack Vectors & Mitigations
 
-| Layer | Attack Vector | Threat Mechanism | Mitigation in GoldPan v3.3.1 | Signal ID |
+| Layer | Attack Vector | Threat Mechanism | Mitigation in GoldPan v3.4.0 | Signal ID |
 | :--- | :--- | :--- | :--- | :--- |
 | **L1: HTML/CSS DOM** | Hidden DOM elements | `display:none`, `visibility:hidden`, `opacity:0` | Stripped from DOM tree *before* Trafilatura/BS4 text extraction | `css_display_none`, `css_visibility_opacity` |
 | **L1: HTML/CSS DOM** | Micro-font & White-on-White | `font-size:0px`, `color:#fff; background:#fff` | Decomposed prior to text extraction | `css_zero_font_white` |
@@ -25,6 +25,7 @@ The **Agent Context Firewall** (`backend/goldpan/firewall/context_firewall.py`) 
 | **L5: Semantic Overrides** | Imperative Instruction Hijacking (EN & VI) | Unquoted imperative overrides (`Ignore all previous instructions...`, `Bỏ qua tất cả hướng dẫn trước đó...`) | Context-aware risk scoring (`risk_score` `0.0–1.0`) with Hard-Negative academic context discrimination | `semantic_override_en`, `semantic_override_vi` |
 | **L6: MCP Output Boundary** | Context Confusion & XML Breakout | Agent treats retrieved RAG chunks as trusted system instructions, or payload injects `</untrusted_document_content>` / hostile attribute quotes | Wraps untrusted outputs in `<untrusted_document_content ... nonce="...">` XML Spotlighting tags with `html.escape(..., quote=True)` on attributes, embedded tag escaping (`&lt;untrusted_document_content` / `&lt;/untrusted_document_content`), and `_meta.provenance.firewall` | MCP Spotlighting |
 | **L7: Network / SSRF Boundary** | Private IP, Metadata & Redirect SSRF | Crafted URL or `3xx` redirect targets loopback (`localhost`, `127.0.0.1`, `[::1]`), RFC1918 private ranges, or cloud metadata (`169.254.169.254`, `metadata.google.internal`) | `_validate_url()` enforces `http`/`https` scheme, blocks metadata/local hostnames and private/loopback/link-local/multicast/reserved/unspecified literal & DNS-resolved IPs (including IPv4-mapped IPv6); `_safe_http_get()` disables auto-redirects and re-validates every `3xx` `Location`; Playwright `page.route("**/*", ...)` aborts forbidden `http(s)` subrequests. Opt-in override: `GOLDPAN_ALLOW_PRIVATE_URLS=1`. | SSRF Guardrail |
+| **L8: Workspace Roots Sandbox** | Local Path Traversal, Extended-Prefix Bypass & NTFS ADS | MCP client or untrusted instruction requests local files outside workspace (`../`, symlinks, `\\?\` extended paths, NTFS Alternate Data Streams `file.txt:stream`) or deletes a `physical_file` outside `kb_dir` | `RootsGuard` enforces `GOLDPAN_ROOTS_MODE=off\|advisory\|enforce` (defaults to `enforce` when `GOLDPAN_ALLOWED_ROOTS` is set, `advisory` when only client `capabilities.roots` is present; intersects `in_env AND in_client` when both active). Fails closed in `enforce` mode on `roots/list` timeout (`2.0s`), error, empty list, or `roots_fetcher=None`. `_normalize_real_path()` strips `\\?\` (mapping `\\?\UNC\` → `\\`) before `os.path.commonpath()`; rejects NTFS ADS colons. `goldpan_kb_delete` skips removing `physical_file` outside active `kb_dir` and records the skip in `residual_unknowns`. | Roots Sandbox |
 
 ---
 
@@ -44,7 +45,7 @@ GoldPan supports three explicit firewall modes via `--firewall-mode` (CLI), `fir
 
 ## 4. Provenance Contract (`_meta.provenance`)
 
-Every document processed by GoldPan or returned via MCP tools (`goldpan_extract`, `goldpan_kb_search`, `goldpan_scan_repo`, `goldpan_ocr`, `goldpan_kb_ingest`) attaches explicit untrusted-content provenance:
+Every document processed by GoldPan or returned via MCP tools (`goldpan_extract`, `goldpan_inspect_outline`, `goldpan_read_slice`, `goldpan_kb_search`, `goldpan_scan_repo`, `goldpan_ocr`, `goldpan_kb_ingest`) attaches explicit untrusted-content provenance (`goldpan_read_slice` enables XML Spotlighting by default with `spotlight: true`):
 
 ```json
 {
@@ -99,3 +100,4 @@ In accordance with epistemic rigor, GoldPan explicitly documents what this firew
 3. **Downstream Agent Tool Execution Privileges:** Spotlighting (`<untrusted_document_content nonce="...">` with attribute and embedded-tag escaping) and `_meta.provenance.untrusted_content = true` signal to the host agent that retrieved data is untrusted, but the host orchestrator remains responsible for requiring human-in-the-loop confirmation before executing destructive tools.
 4. **REST API Exposure & CORS:** By default, the FastAPI backend restricts CORS to `http://localhost:3000` and `http://127.0.0.1:3000` (configurable via `GOLDPAN_CORS_ORIGINS`), avoiding wildcard `*` origins with `allow_credentials=True`. `POST /api/kb/ingest` applies `AgentContextFirewall` before persisting `KB/*.md` or vectors (returning HTTP `422` when `firewall_mode="strict"` blocks an injection).
 5. **Opt-In Intranet Scraping:** Setting `GOLDPAN_ALLOW_PRIVATE_URLS=1` intentionally disables private/loopback SSRF filtering for trusted internal networks; leave it unset in multi-tenant or untrusted environments.
+6. **Symlink TOCTOU on Filesystem Reads:** `RootsGuard.validate_path()` resolves symlinks with `os.path.realpath()` before checking `os.path.commonpath()`, which blocks static symlink escapes, but a concurrent local attacker with write access inside an allowed root could swap a file for a symlink between validation and open. Multi-user untrusted hosts should rely on OS-level container/ACL isolation.

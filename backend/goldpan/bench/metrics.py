@@ -51,8 +51,16 @@ def compute_mrr_at_k(
     return 0.0
 
 
-def compute_dataset_sha256(path: str | Path) -> str:
-    """Compute SHA-256 hex digest of a frozen benchmark dataset file."""
+def compute_dataset_sha256(
+    path: str | Path, *, normalize_newlines: bool = True
+) -> str:
+    """Compute SHA-256 hex digest of a frozen benchmark dataset file.
+
+    When ``normalize_newlines`` is True (default), CRLF sequences are normalized
+    to LF so pinned digests match identically across Windows, Linux, and macOS.
+    """
     file_path = Path(path)
     data = file_path.read_bytes()
+    if normalize_newlines:
+        data = data.replace(b"\r\n", b"\n")
     return hashlib.sha256(data).hexdigest()

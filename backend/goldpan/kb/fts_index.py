@@ -3,6 +3,7 @@
 import json
 import re
 import sqlite3
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,11 @@ _VN_STOPWORDS = {
 }
 
 
+def normalize_filter_value(val: str) -> str:
+    """Unicode-exact filter normalization: NFC, collapse whitespace, strip, uppercase."""
+    return unicodedata.normalize("NFC", re.sub(r"\s+", " ", str(val))).strip().upper()
+
+
 def _extract_search_tokens_and_bigrams(text: str, fold: bool = False) -> list[str]:
     """Tokenize text into unigrams and adjacent compound bigrams."""
     target = (
@@ -98,10 +104,81 @@ class SQLiteFTS5Index:
                     chunk_id TEXT PRIMARY KEY,
                     source TEXT,
                     raw_text TEXT,
-                    metadata_json TEXT
+                    metadata_json TEXT,
+                    document_id TEXT,
+                    loai_van_ban TEXT,
+                    so_hieu TEXT
                 );
                 """
             )
+            existing_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(kb_chunks_meta)").fetchall()
+            }
+            for col_name in ("document_id", "loai_van_ban", "so_hieu"):
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE kb_chunks_meta ADD COLUMN {col_name} TEXT"
+                    )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_kb_meta_document_id ON kb_chunks_meta(document_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_kb_meta_source ON kb_chunks_meta(source)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_kb_meta_loai_van_ban ON kb_chunks_meta(loai_van_ban)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_kb_meta_so_hieu ON kb_chunks_meta(so_hieu)"
+            )
+            # Python-side backfill (never SQLite UPPER(), which is ASCII-only)
+            rows = conn.execute(
+                "SELECT chunk_id, document_id, loai_van_ban, so_hieu, metadata_json FROM kb_chunks_meta"
+            ).fetchall()
+            updates: list[tuple[str | None, str | None, str | None, str]] = []
+            for row in rows:
+                try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                except Exception:
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                raw_doc_id = meta.get("document_id")
+                norm_doc_id = (
+                    str(raw_doc_id).strip()
+                    if raw_doc_id is not None and str(raw_doc_id).strip()
+                    else None
+                )
+                raw_loai = meta.get("loai_van_ban")
+                norm_loai = (
+                    normalize_filter_value(str(raw_loai))
+                    if raw_loai is not None and str(raw_loai).strip()
+                    else None
+                )
+                raw_so_hieu = meta.get("so_hieu")
+                norm_so_hieu = (
+                    normalize_filter_value(str(raw_so_hieu))
+                    if raw_so_hieu is not None and str(raw_so_hieu).strip()
+                    else None
+                )
+                if (
+                    row["document_id"] != norm_doc_id
+                    or row["loai_van_ban"] != norm_loai
+                    or row["so_hieu"] != norm_so_hieu
+                ):
+                    updates.append(
+                        (norm_doc_id, norm_loai, norm_so_hieu, str(row["chunk_id"]))
+                    )
+            if updates:
+                conn.executemany(
+                    """
+                    UPDATE kb_chunks_meta
+                    SET document_id = ?, loai_van_ban = ?, so_hieu = ?
+                    WHERE chunk_id = ?
+                    """,
+                    updates,
+                )
             conn.execute(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts USING fts5(
@@ -125,8 +202,26 @@ class SQLiteFTS5Index:
         if not chunk_ids:
             return
         with self._connect() as conn:
-            for cid, text, meta in zip(chunk_ids, texts, metadatas):
+            for cid, text, meta in zip(chunk_ids, texts, metadatas, strict=False):
                 source = str(meta.get("source", ""))
+                raw_doc_id = meta.get("document_id")
+                document_id = (
+                    str(raw_doc_id).strip()
+                    if raw_doc_id is not None and str(raw_doc_id).strip()
+                    else None
+                )
+                raw_loai = meta.get("loai_van_ban")
+                loai_van_ban = (
+                    normalize_filter_value(str(raw_loai))
+                    if raw_loai is not None and str(raw_loai).strip()
+                    else None
+                )
+                raw_so_hieu = meta.get("so_hieu")
+                so_hieu = (
+                    normalize_filter_value(str(raw_so_hieu))
+                    if raw_so_hieu is not None and str(raw_so_hieu).strip()
+                    else None
+                )
                 nfc_tokens = " ".join(
                     _extract_search_tokens_and_bigrams(text, fold=False)
                 )
@@ -137,10 +232,21 @@ class SQLiteFTS5Index:
                 conn.execute("DELETE FROM kb_chunks_fts WHERE chunk_id = ?", (cid,))
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO kb_chunks_meta (chunk_id, source, raw_text, metadata_json)
-                    VALUES (?, ?, ?, ?)
+                    INSERT OR REPLACE INTO kb_chunks_meta (
+                        chunk_id, source, raw_text, metadata_json,
+                        document_id, loai_van_ban, so_hieu
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (cid, source, text, json.dumps(meta, ensure_ascii=False)),
+                    (
+                        cid,
+                        source,
+                        text,
+                        json.dumps(meta, ensure_ascii=False),
+                        document_id,
+                        loai_van_ban,
+                        so_hieu,
+                    ),
                 )
                 conn.execute(
                     """
@@ -151,8 +257,17 @@ class SQLiteFTS5Index:
                 )
             conn.commit()
 
-    def search_bm25(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        """Query the persistent FTS5 index using BM25 over both accented NFC and folded tokens."""
+    def search_bm25(
+        self,
+        query: str,
+        limit: int = 10,
+        filters: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query the persistent FTS5 index using BM25 over accented NFC and folded tokens.
+
+        When ``filters`` is provided, exact parameterized SQL predicates are applied
+        on ``kb_chunks_meta`` **before** ``LIMIT`` (no ``COLLATE NOCASE``).
+        """
         if not query or not query.strip():
             return []
 
@@ -186,7 +301,32 @@ class SQLiteFTS5Index:
         if not match_expr:
             return []
 
-        sql = """
+        where_parts = ["kb_chunks_fts MATCH ?"]
+        params: list[Any] = [match_expr]
+        if filters:
+            doc_id = filters.get("document_id")
+            if doc_id is not None and str(doc_id).strip():
+                where_parts.append("m.document_id = ?")
+                params.append(str(doc_id).strip())
+            source = filters.get("source")
+            if source is not None and str(source).strip():
+                src_val = str(source).strip()
+                where_parts.append(
+                    "(m.source = ? OR json_extract(m.metadata_json, '$.source_url') = ? "
+                    "OR json_extract(m.metadata_json, '$.file_path') = ?)"
+                )
+                params.extend([src_val, src_val, src_val])
+            loai = filters.get("loai_van_ban")
+            if loai is not None and str(loai).strip():
+                where_parts.append("m.loai_van_ban = ?")
+                params.append(normalize_filter_value(str(loai)))
+            so_hieu = filters.get("so_hieu")
+            if so_hieu is not None and str(so_hieu).strip():
+                where_parts.append("m.so_hieu = ?")
+                params.append(normalize_filter_value(str(so_hieu)))
+
+        params.append(max(1, limit))
+        sql = f"""
             SELECT
                 f.chunk_id AS chunk_id,
                 m.raw_text AS raw_text,
@@ -194,13 +334,13 @@ class SQLiteFTS5Index:
                 bm25(kb_chunks_fts, 0.0, 1.5, 3.0, 2.0) AS bm25_score
             FROM kb_chunks_fts f
             JOIN kb_chunks_meta m ON f.chunk_id = m.chunk_id
-            WHERE kb_chunks_fts MATCH ?
+            WHERE {" AND ".join(where_parts)}
             ORDER BY bm25_score ASC
             LIMIT ?
         """
         results: list[dict[str, Any]] = []
         with self._connect() as conn:
-            rows = conn.execute(sql, (match_expr, max(1, limit))).fetchall()
+            rows = conn.execute(sql, tuple(params)).fetchall()
             for rank_idx, row in enumerate(rows):
                 meta = {}
                 try:
@@ -229,8 +369,8 @@ class SQLiteFTS5Index:
             target_ids: set[str] = set(chunk_ids or [])
             if document_id:
                 rows = conn.execute(
-                    "SELECT chunk_id FROM kb_chunks_meta WHERE chunk_id LIKE ?",
-                    (f"{document_id}_chunk_%",),
+                    "SELECT chunk_id FROM kb_chunks_meta WHERE document_id = ? OR chunk_id LIKE ?",
+                    (document_id, f"{document_id}_chunk_%"),
                 ).fetchall()
                 for r in rows:
                     target_ids.add(str(r["chunk_id"]))

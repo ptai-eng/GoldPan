@@ -1,6 +1,7 @@
 """Core codebase scanner orchestrating RepoWalker and AgentContextFirewall."""
 
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from ..filters.vn_encoding import normalize_vietnamese_text
@@ -32,8 +33,15 @@ class CodeScanner:
 
         self.firewall = AgentContextFirewall(mode=self.mode, profile=self.profile)
 
-    def scan(self) -> ScanReport:
+    def scan(
+        self,
+        progress_callback: Callable[[float, float | None, str | None], None]
+        | None = None,
+    ) -> ScanReport:
         t0 = time.perf_counter()
+        check_cancelled = getattr(progress_callback, "check_cancelled", None)
+        last_emit_count = 0
+        last_emit_time = t0
         walker = RepoWalker(
             root_dir=self.root_dir,
             include_patterns=self.include_patterns,
@@ -59,6 +67,9 @@ class CodeScanner:
                 if stop.value:
                     walker_skipped, walker_unknowns = stop.value
                 break
+
+            if callable(check_cancelled):
+                check_cancelled()
 
             try:
                 raw_text = full_path.read_text(encoding="utf-8", errors="replace")
@@ -104,6 +115,28 @@ class CodeScanner:
                 target_file = self.out_dir / rel_posix
                 target_file.parent.mkdir(parents=True, exist_ok=True)
                 target_file.write_text(cleansed_text, encoding="utf-8")
+
+            if progress_callback is not None:
+                now = time.perf_counter()
+                if (
+                    files_scanned == 1
+                    or (files_scanned - last_emit_count) >= 25
+                    or (now - last_emit_time) >= 0.2
+                ):
+                    progress_callback(
+                        float(files_scanned),
+                        None,
+                        f"Scanned {files_scanned} files ({rel_posix})",
+                    )
+                    last_emit_count = files_scanned
+                    last_emit_time = now
+
+        if progress_callback is not None and files_scanned > last_emit_count:
+            progress_callback(
+                float(files_scanned),
+                None,
+                f"Scan complete: {files_scanned} files",
+            )
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         files_skipped = walker_skipped + read_errors_skipped

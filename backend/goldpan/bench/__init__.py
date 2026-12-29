@@ -1,4 +1,4 @@
-"""GoldPan AI v3.0 Dual-Track Evaluation Benchmark Suite (GoldPan Bench)."""
+"""GoldPan AI v3.4 Quad-Track Evaluation Benchmark Suite (GoldPan Bench)."""
 
 from .metrics import (
     compute_dataset_sha256,

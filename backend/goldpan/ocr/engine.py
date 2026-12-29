@@ -2,6 +2,7 @@
 
 import shutil
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -188,12 +189,17 @@ class VietnameseOfflineOCR:
         file_path: str | Path,
         max_pages: int = 25,
         dpi: int = 200,
+        progress_callback: Callable[[float, float | None, str | None], None]
+        | None = None,
     ) -> OCRResult:
         """
         Check if PDF is a scanned document and run OCR page-by-page.
         Combines results into a unified Markdown document with page demarcation.
         """
         t0 = time.perf_counter()
+        check_cancelled = getattr(progress_callback, "check_cancelled", None)
+        if callable(check_cancelled):
+            check_cancelled()
         scanned_flag, scanned_indices, total_pages = is_scanned_pdf(file_path)
 
         page_images = render_all_pdf_pages(file_path, max_pages=max_pages, dpi=dpi)
@@ -212,8 +218,11 @@ class VietnameseOfflineOCR:
 
         page_results: list[PageOCRResult] = []
         md_sections: list[str] = []
+        pages_to_process = len(page_images)
 
-        for p_idx, img in page_images:
+        for seq_idx, (p_idx, img) in enumerate(page_images, start=1):
+            if callable(check_cancelled):
+                check_cancelled()
             res = self.extract_from_image(img, page_index=p_idx)
             page_results.append(res)
             if res.text:
@@ -221,6 +230,12 @@ class VietnameseOfflineOCR:
                 if scanned_flag:
                     header += " *(Scan OCR)*"
                 md_sections.append(f"{header}\n\n{res.text}")
+            if progress_callback is not None:
+                progress_callback(
+                    float(seq_idx),
+                    float(pages_to_process),
+                    f"OCR page {seq_idx}/{pages_to_process} ({res.backend})",
+                )
 
         full_md = "\n\n".join(md_sections).strip()
         avg_conf = (
