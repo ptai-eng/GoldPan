@@ -177,14 +177,15 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import glob, os, subprocess
+          import glob, os, re, subprocess
           wheel = os.path.abspath(glob.glob("dist/goldpan-*.whl")[0])
           res = subprocess.run(
               ["uvx", "--from", f"{wheel}[http]", "goldpan", "mcp", "--help"],
               capture_output=True, text=True, check=False,
           )
           assert res.returncode == 0, f"http extra help failed: {res.stderr}"
-          assert "--transport" in res.stdout
+          plain = re.sub(r"\x1b\[[0-9;]*m", "", res.stdout)
+          assert "--transport" in plain, res.stdout
           print("[http] extra smoke passed!")
           PY
 

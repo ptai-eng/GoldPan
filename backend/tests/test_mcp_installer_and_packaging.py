@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -148,7 +149,8 @@ def test_cli_mcp_subcommand_install_uninstall_and_flag_conflict(tmp_path: Path) 
 
     res_help_inst = runner.invoke(app, ["mcp", "install", "--help"])
     assert res_help_inst.exit_code == 0, res_help_inst.output
-    assert "--runner" in res_help_inst.output
+    clean_help_inst = re.sub(r"\x1b\[[0-9;]*m", "", res_help_inst.output)
+    assert "--runner" in clean_help_inst
 
     res_help_uninst = runner.invoke(app, ["mcp", "uninstall", "--help"])
     assert res_help_uninst.exit_code == 0, res_help_uninst.output

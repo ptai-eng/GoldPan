@@ -356,45 +356,49 @@ class TaskManager:
             with contextlib.suppress(OSError):
                 spill_path.unlink()
 
+    def _prune_conn(self, conn: sqlite3.Connection, now: float) -> list[str]:
+        removed_ids: list[str] = []
+        cur = conn.execute(
+            """
+            SELECT task_id FROM tasks
+            WHERE expires_at < ? AND status IN ('completed', 'failed', 'cancelled')
+            """,
+            (now,),
+        )
+        expired_ids = [str(r["task_id"]) for r in cur.fetchall()]
+        if expired_ids:
+            placeholders = ",".join("?" for _ in expired_ids)
+            conn.execute(
+                f"DELETE FROM tasks WHERE task_id IN ({placeholders})",
+                expired_ids,
+            )
+            removed_ids.extend(expired_ids)
+
+        cur = conn.execute(
+            """
+            SELECT task_id FROM tasks
+            WHERE status IN ('completed', 'failed', 'cancelled')
+            ORDER BY updated_at DESC, created_at DESC, rowid DESC
+            LIMIT -1 OFFSET ?
+            """,
+            (self.history_max,),
+        )
+        overflow_ids = [str(r["task_id"]) for r in cur.fetchall()]
+        if overflow_ids:
+            placeholders = ",".join("?" for _ in overflow_ids)
+            conn.execute(
+                f"DELETE FROM tasks WHERE task_id IN ({placeholders})",
+                overflow_ids,
+            )
+            removed_ids.extend(overflow_ids)
+        return removed_ids
+
     def _prune_tasks(self) -> None:
         now = time.time()
         removed_ids: list[str] = []
         conn = self._connect()
         try:
-            cur = conn.execute(
-                """
-                SELECT task_id FROM tasks
-                WHERE expires_at < ? AND status IN ('completed', 'failed', 'cancelled')
-                """,
-                (now,),
-            )
-            expired_ids = [str(r["task_id"]) for r in cur.fetchall()]
-            if expired_ids:
-                placeholders = ",".join("?" for _ in expired_ids)
-                conn.execute(
-                    f"DELETE FROM tasks WHERE task_id IN ({placeholders})",
-                    expired_ids,
-                )
-                removed_ids.extend(expired_ids)
-
-            cur = conn.execute(
-                """
-                SELECT task_id FROM tasks
-                WHERE status IN ('completed', 'failed', 'cancelled')
-                ORDER BY updated_at DESC, created_at DESC
-                LIMIT -1 OFFSET ?
-                """,
-                (self.history_max,),
-            )
-            overflow_ids = [str(r["task_id"]) for r in cur.fetchall()]
-            if overflow_ids:
-                placeholders = ",".join("?" for _ in overflow_ids)
-                conn.execute(
-                    f"DELETE FROM tasks WHERE task_id IN ({placeholders})",
-                    overflow_ids,
-                )
-                removed_ids.extend(overflow_ids)
-
+            removed_ids = self._prune_conn(conn, now)
             if removed_ids:
                 conn.commit()
         except Exception as exc:
@@ -555,6 +559,7 @@ class TaskManager:
         def _worker() -> None:
             now_start = time.time()
             iso_start = _utc_iso_now()
+            pruned_ids: list[str] = []
             try:
                 if cancel_event.is_set() or self.is_cancel_requested(task_id):
                     raise RequestCancelledError("Task cancelled before execution.")
@@ -584,6 +589,7 @@ class TaskManager:
                     if isinstance(res, dict) and res.get("isError")
                     else "Completed"
                 )
+                now_done = time.time()
                 conn = self._connect()
                 try:
                     conn.execute(
@@ -597,15 +603,17 @@ class TaskManager:
                             res_json,
                             truncated,
                             msg,
-                            time.time(),
+                            now_done,
                             _utc_iso_now(),
                             task_id,
                         ),
                     )
+                    pruned_ids = self._prune_conn(conn, now_done)
                     conn.commit()
                 finally:
                     conn.close()
             except RequestCancelledError:
+                now_done = time.time()
                 conn = self._connect()
                 try:
                     conn.execute(
@@ -615,8 +623,9 @@ class TaskManager:
                             heartbeat_at = ?, updated_at = ?
                         WHERE task_id = ?
                         """,
-                        (time.time(), _utc_iso_now(), task_id),
+                        (now_done, _utc_iso_now(), task_id),
                     )
+                    pruned_ids = self._prune_conn(conn, now_done)
                     conn.commit()
                 finally:
                     conn.close()
@@ -625,6 +634,7 @@ class TaskManager:
                     {"code": type(exc).__name__, "message": str(exc)},
                     ensure_ascii=False,
                 )
+                now_done = time.time()
                 conn = self._connect()
                 try:
                     conn.execute(
@@ -637,22 +647,24 @@ class TaskManager:
                         (
                             err_payload,
                             str(exc)[:300],
-                            time.time(),
+                            now_done,
                             _utc_iso_now(),
                             task_id,
                         ),
                     )
+                    pruned_ids = self._prune_conn(conn, now_done)
                     conn.commit()
                 finally:
                     conn.close()
             finally:
+                for tid in pruned_ids:
+                    self._remove_spill_file(tid)
                 with self._lock:
                     self._cancel_events.pop(task_id, None)
                     ev = self._done_events.pop(task_id, None)
                     self._active_local_count = max(0, self._active_local_count - 1)
                     if ev is not None:
                         ev.set()
-                self._prune_tasks()
 
         initial_task = self.get_task(task_id, owner_scope=owner_scope)
         try:
