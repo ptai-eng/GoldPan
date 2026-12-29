@@ -1,24 +1,24 @@
 """Dual-Mode Hybrid Knowledge Base Manager (Multilingual E5 v3 ONNX + SQLite FTS5 + Gemini 768d MRL)."""
 
+import contextlib
 import hashlib
 import logging
 import math
 import os
 import re
+import threading
 import time
-import unicodedata
-import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-import chromadb
-
+from ..core.paths import require_extra, resolve_default_kb_dir
 from ..filters.vn_encoding import fold_vietnamese_diacritics, normalize_vietnamese_text
 from ..firewall.context_firewall import AgentContextFirewall
 from .chunker import HierarchicalBreadcrumbChunker
 from .fts_index import SQLiteFTS5Index, normalize_filter_value
+from .ids import compute_document_id
 from .onnx_embedder import (
     LegacyMiniLMEmbeddingFunction,
     MultilingualE5EmbeddingFunction,
@@ -30,16 +30,7 @@ logger = logging.getLogger(__name__)
 GEMINI_EMBEDDING_DIM = 768
 RRF_K = 60
 
-
-def compute_document_id(text: str, source: str | None = None) -> str:
-    """
-    Computes a deterministic, content-addressed UUID5 for idempotent ingestion.
-    Normalizes Vietnamese encodings (VNI, TCVN3, NFD -> NFC) so identical texts hash identically.
-    """
-    norm_text, _ = normalize_vietnamese_text((text or "").strip())
-    norm_source = unicodedata.normalize("NFC", (source or "").strip())
-    seed = f"{norm_source}\n---\n{norm_text}"
-    return str(uuid.uuid5(uuid.NAMESPACE_OID, seed))
+__all__ = ["ChromaManager", "compute_document_id"]
 
 
 def _l2_normalize(vec: list[float]) -> list[float]:
@@ -138,9 +129,11 @@ def _meta_matches_filters(
 ) -> bool:
     """Check whether chunk metadata satisfies all normalized search filters."""
     m = meta or {}
-    if "document_id" in norm_filters:
-        if str(m.get("document_id") or "").strip() != norm_filters["document_id"]:
-            return False
+    if (
+        "document_id" in norm_filters
+        and str(m.get("document_id") or "").strip() != norm_filters["document_id"]
+    ):
+        return False
     if "source" in norm_filters:
         target = norm_filters["source"]
         candidates = {
@@ -172,10 +165,14 @@ def _manual_l2_rank(
     if r_embs is None:
         return [], [], [], []
     scored: list[tuple[float, str, str, dict[str, Any]]] = []
-    for cid_i, doc_i, meta_i, emb_i in zip(r_ids, r_docs, r_metas, r_embs):
+    for cid_i, doc_i, meta_i, emb_i in zip(
+        r_ids, r_docs, r_metas, r_embs, strict=False
+    ):
         if emb_i is None:
             continue
-        d_val = sum((float(a) - float(b)) ** 2 for a, b in zip(q_vec, emb_i))
+        d_val = sum(
+            (float(a) - float(b)) ** 2 for a, b in zip(q_vec, emb_i, strict=False)
+        )
         scored.append((d_val, str(cid_i), str(doc_i), meta_i or {}))
     scored.sort(key=lambda x: x[0])
     scored = scored[: max(0, top_k)]
@@ -231,7 +228,7 @@ def _query_filtered_collection(
 
         matched_ids: list[str] = []
         all_exact_stored = True
-        for cid_i, meta_i in zip(r_ids, r_metas):
+        for cid_i, meta_i in zip(r_ids, r_metas, strict=False):
             if _meta_matches_filters(meta_i, norm_filters):
                 matched_ids.append(str(cid_i))
                 m_dict = meta_i or {}
@@ -331,6 +328,12 @@ class ChromaManager:
         self.embedding_model = embedding_model
         self.device_override = device_override
         os.makedirs(self.persist_directory, exist_ok=True)
+        self._kb_lock = threading.RLock()
+
+        try:
+            import chromadb
+        except ImportError:
+            require_extra("chromadb", "kb", "Knowledge Base vector storage")
 
         self.client = chromadb.PersistentClient(path=self.persist_directory)
         self.chunker = HierarchicalBreadcrumbChunker(chunk_size=1000, overlap=150)
@@ -394,22 +397,23 @@ class ChromaManager:
     def check_migration_status(self) -> dict[str, Any]:
         """Check if legacy v2 collection (`goldpan_kb_local`) has documents while v3 is empty."""
         v2_count = 0
-        try:
-            existing = [
-                c.name if hasattr(c, "name") else str(c)
-                for c in self.client.list_collections()
-            ]
-            if self.COLLECTION_V2_LEGACY in existing:
-                v2_col = self.client.get_collection(self.COLLECTION_V2_LEGACY)
-                v2_count = v2_col.count()
-        except Exception:
-            v2_count = 0
+        with self._kb_lock:
+            try:
+                existing = [
+                    c.name if hasattr(c, "name") else str(c)
+                    for c in self.client.list_collections()
+                ]
+                if self.COLLECTION_V2_LEGACY in existing:
+                    v2_col = self.client.get_collection(self.COLLECTION_V2_LEGACY)
+                    v2_count = v2_col.count()
+            except Exception:
+                v2_count = 0
 
-        v3_count = (
-            self.local_collection.count()
-            if self.collection_name == self.COLLECTION_V3
-            else 0
-        )
+            v3_count = (
+                self.local_collection.count()
+                if self.collection_name == self.COLLECTION_V3
+                else 0
+            )
         needs_migration = v2_count > 0 and v3_count == 0
         return {
             "v2_collection": self.COLLECTION_V2_LEGACY,
@@ -458,11 +462,13 @@ class ChromaManager:
                         return index, _l2_normalize(raw_values)
 
                     error_data = res.text
-                    if res.status_code == 429 or "RESOURCE_EXHAUSTED" in error_data:
-                        if attempt < max_retries - 1:
-                            time.sleep(backoff)
-                            backoff *= 2
-                            continue
+                    if (
+                        (res.status_code == 429 or "RESOURCE_EXHAUSTED" in error_data)
+                        and attempt < max_retries - 1
+                    ):
+                        time.sleep(backoff)
+                        backoff *= 2
+                        continue
                     raise ValueError(
                         f"Gemini API Error ({res.status_code}): {error_data}"
                     )
@@ -582,12 +588,12 @@ class ChromaManager:
         if not document_id or document_id == "auto":
             document_id = compute_document_id(norm_text, str(source_key))
 
-        self.delete_document(document_id)
-
         chunk_items = self.chunker.chunk_document(
             norm_text, source_name=str(source_key)
         )
         if not chunk_items:
+            with self._kb_lock:
+                self.delete_document(document_id)
             return "none", 0
 
         chunks = [item.text for item in chunk_items]
@@ -613,6 +619,7 @@ class ChromaManager:
                     )
             per_chunk_metas.append(c_meta)
 
+        # Compute embeddings strictly outside _kb_lock so readers are not stalled.
         if effective_api_key and not effective_prefer_local:
             try:
                 embeddings = self._get_gemini_embeddings(
@@ -623,24 +630,26 @@ class ChromaManager:
                 meta_with_mode = [
                     {**m, "embedding_mode": "gemini_api"} for m in per_chunk_metas
                 ]
-                self.gemini_collection.upsert(
-                    documents=chunks,
-                    ids=ids,
-                    metadatas=meta_with_mode,
-                    embeddings=embeddings,
-                )
-                if self.fts_index is not None:
-                    fts_metas = [
-                        {
-                            **m,
-                            "source": m.get("source_url")
-                            or m.get("file_path")
-                            or m.get("source")
-                            or str(source_key),
-                        }
-                        for m in meta_with_mode
-                    ]
-                    self.fts_index.upsert_chunks(ids, chunks, fts_metas)
+                fts_metas = [
+                    {
+                        **m,
+                        "source": m.get("source_url")
+                        or m.get("file_path")
+                        or m.get("source")
+                        or str(source_key),
+                    }
+                    for m in meta_with_mode
+                ]
+                with self._kb_lock:
+                    self.delete_document(document_id)
+                    self.gemini_collection.upsert(
+                        documents=chunks,
+                        ids=ids,
+                        metadatas=meta_with_mode,
+                        embeddings=embeddings,
+                    )
+                    if self.fts_index is not None:
+                        self.fts_index.upsert_chunks(ids, chunks, fts_metas)
                 return "gemini_api", len(chunks)
             except Exception as e:
                 logger.warning(
@@ -652,24 +661,26 @@ class ChromaManager:
             {**m, "embedding_mode": "local_onnx"} for m in per_chunk_metas
         ]
         local_embeddings = self.local_ef(chunks)
-        self.local_collection.upsert(
-            documents=chunks,
-            ids=ids,
-            embeddings=local_embeddings,
-            metadatas=meta_with_mode,
-        )
-        if self.fts_index is not None:
-            fts_metas = [
-                {
-                    **m,
-                    "source": m.get("source_url")
-                    or m.get("file_path")
-                    or m.get("source")
-                    or str(source_key),
-                }
-                for m in meta_with_mode
-            ]
-            self.fts_index.upsert_chunks(ids, chunks, fts_metas)
+        fts_metas = [
+            {
+                **m,
+                "source": m.get("source_url")
+                or m.get("file_path")
+                or m.get("source")
+                or str(source_key),
+            }
+            for m in meta_with_mode
+        ]
+        with self._kb_lock:
+            self.delete_document(document_id)
+            self.local_collection.upsert(
+                documents=chunks,
+                ids=ids,
+                embeddings=local_embeddings,
+                metadatas=meta_with_mode,
+            )
+            if self.fts_index is not None:
+                self.fts_index.upsert_chunks(ids, chunks, fts_metas)
         return "local_onnx", len(chunks)
 
     def add_document(
@@ -700,12 +711,13 @@ class ChromaManager:
                 ids.append(f"doc_{content_hash}")
                 metadatas.append(meta)
             embeddings = self.local_ef(raw_chunks)
-            self.local_collection.upsert(
-                ids=ids,
-                documents=raw_chunks,
-                embeddings=embeddings,
-                metadatas=metadatas,
-            )
+            with self._kb_lock:
+                self.local_collection.upsert(
+                    ids=ids,
+                    documents=raw_chunks,
+                    embeddings=embeddings,
+                    metadatas=metadatas,
+                )
             return len(ids)
 
         meta_in = {
@@ -740,7 +752,7 @@ class ChromaManager:
             counts = Counter(toks)
             doc_tokens[cid] = counts
             doc_lens[cid] = max(1, len(toks))
-            for t in counts.keys():
+            for t in counts:
                 df[t] += 1
 
         avgdl = sum(doc_lens.values()) / max(1, N)
@@ -792,17 +804,20 @@ class ChromaManager:
         gemini_rank_order: list[str] = []
         fts_rank_order: list[str] = []
 
-        # 1. Query Local ONNX collection (384d) using `query: ` prefix via embed_query
+        # 1. Query Local ONNX collection (384d) using `query: ` prefix via embed_query (outside _kb_lock)
         try:
-            if self.local_collection.count() > 0:
+            with self._kb_lock:
+                local_count = self.local_collection.count()
+            if local_count > 0:
                 q_vec = self.local_ef.embed_query(norm_query)
-                ids, docs, metas, dists = _query_filtered_collection(
-                    self.local_collection,
-                    q_vec=q_vec,
-                    pool_size=pool_size,
-                    norm_filters=norm_filters,
-                )
-                for cid, doc, meta, dist in zip(ids, docs, metas, dists):
+                with self._kb_lock:
+                    ids, docs, metas, dists = _query_filtered_collection(
+                        self.local_collection,
+                        q_vec=q_vec,
+                        pool_size=pool_size,
+                        norm_filters=norm_filters,
+                    )
+                for cid, doc, meta, dist in zip(ids, docs, metas, dists, strict=False):
                     m = meta or {}
                     key = f"local::{cid}"
                     local_rank_order.append(key)
@@ -826,22 +841,27 @@ class ChromaManager:
         except Exception as e:
             logger.warning("[ChromaManager] Local collection search warning: %s", e)
 
-        # 2. Query Gemini Cloud collection (768d MRL) if API key is configured
+        # 2. Query Gemini Cloud collection (768d MRL) if API key is configured (embedding outside _kb_lock)
         if effective_api_key:
             try:
-                if self.gemini_collection.count() > 0:
+                with self._kb_lock:
+                    gemini_count = self.gemini_collection.count()
+                if gemini_count > 0:
                     q_emb = self._get_gemini_embeddings(
                         [norm_query],
                         output_dimensionality=GEMINI_EMBEDDING_DIM,
                         api_key=effective_api_key,
                     )
-                    ids, docs, metas, dists = _query_filtered_collection(
-                        self.gemini_collection,
-                        q_vec=q_emb[0],
-                        pool_size=pool_size,
-                        norm_filters=norm_filters,
-                    )
-                    for cid, doc, meta, dist in zip(ids, docs, metas, dists):
+                    with self._kb_lock:
+                        ids, docs, metas, dists = _query_filtered_collection(
+                            self.gemini_collection,
+                            q_vec=q_emb[0],
+                            pool_size=pool_size,
+                            norm_filters=norm_filters,
+                        )
+                    for cid, doc, meta, dist in zip(
+                        ids, docs, metas, dists, strict=False
+                    ):
                         m = meta or {}
                         key = f"gemini::{cid}"
                         gemini_rank_order.append(key)
@@ -870,11 +890,12 @@ class ChromaManager:
         # 3. Query Persistent SQLite FTS5 Lexical Index (if v3 enabled)
         if self.fts_index is not None:
             try:
-                fts_hits = self.fts_index.search_bm25(
-                    norm_query,
-                    limit=pool_size,
-                    filters=norm_filters or None,
-                )
+                with self._kb_lock:
+                    fts_hits = self.fts_index.search_bm25(
+                        norm_query,
+                        limit=pool_size,
+                        filters=norm_filters or None,
+                    )
                 for hit in fts_hits:
                     cid = hit["id"]
                     meta = hit.get("metadata") or {}
@@ -956,20 +977,24 @@ class ChromaManager:
 
     def query(self, query_text: str, n_results: int = 5) -> list[dict[str, Any]]:
         """Perform pure dense vector search."""
-        total_docs = self.local_collection.count()
+        with self._kb_lock:
+            total_docs = self.local_collection.count()
         if total_docs == 0:
             return []
 
         actual_n = min(n_results, total_docs)
         q_emb = self.local_ef.embed_query(query_text)
-        res = self.local_collection.query(query_embeddings=[q_emb], n_results=actual_n)
+        with self._kb_lock:
+            res = self.local_collection.query(
+                query_embeddings=[q_emb], n_results=actual_n
+            )
         formatted: list[dict[str, Any]] = []
         if res and res.get("documents") and res["documents"][0]:
             docs = res["documents"][0]
             metas = res["metadatas"][0] if res.get("metadatas") else [{}] * len(docs)
             dists = res["distances"][0] if res.get("distances") else [0.0] * len(docs)
             ids = res["ids"][0] if res.get("ids") else [""] * len(docs)
-            for cid, doc, meta, dist in zip(ids, docs, metas, dists):
+            for cid, doc, meta, dist in zip(ids, docs, metas, dists, strict=False):
                 formatted.append(
                     {
                         "id": cid,
@@ -1007,7 +1032,8 @@ class ChromaManager:
                     "bm25_score": 0.0,
                 }
 
-            all_data = self.local_collection.get(include=["documents", "metadatas"])
+            with self._kb_lock:
+                all_data = self.local_collection.get(include=["documents", "metadatas"])
             all_ids: list[str] = all_data.get("ids") or []
             all_docs: list[str] = all_data.get("documents") or []
             all_metas: list[dict[str, Any]] = all_data.get("metadatas") or [{}] * len(
@@ -1090,56 +1116,57 @@ class ChromaManager:
         """Lists all unique documents across Local ONNX and Gemini collections with chunk counts."""
         docs: dict[str, dict] = {}
         seen_chunk_ids: dict[str, set[str]] = {}
-        for col in (
-            self.local_collection,
-            self.gemini_collection,
-            self.legacy_collection,
-        ):
-            if col is None:
-                continue
-            col_name = str(getattr(col, "name", id(col)))
-            try:
-                results = col.get(include=["metadatas"])
-                metas = results.get("metadatas") or []
-                raw_ids = results.get("ids") or [
-                    f"{col_name}::{i}" for i in range(len(metas))
-                ]
-                for cid, meta in zip(raw_ids, metas):
-                    if meta and "document_id" in meta:
-                        doc_id = str(meta["document_id"])
-                        seen_chunk_ids.setdefault(doc_id, set()).add(str(cid))
-                        if doc_id not in docs:
-                            entry: dict[str, Any] = {
-                                "id": doc_id,
-                                "title": meta.get("title", "Unknown Document"),
-                                "source": meta.get("source_url")
-                                or meta.get("file_path")
-                                or meta.get("source")
-                                or "Unknown",
-                                "embedding_mode": meta.get(
-                                    "embedding_mode", "local_onnx"
-                                ),
-                                "physical_file": meta.get("physical_file"),
-                                "chunk_count": 0,
-                            }
-                            if meta.get("loai_van_ban"):
-                                entry["loai_van_ban"] = meta["loai_van_ban"]
-                            if meta.get("so_hieu"):
-                                entry["so_hieu"] = meta["so_hieu"]
-                            docs[doc_id] = entry
-                        else:
-                            if (
-                                "loai_van_ban" not in docs[doc_id]
-                                and meta.get("loai_van_ban")
-                            ):
-                                docs[doc_id]["loai_van_ban"] = meta["loai_van_ban"]
-                            if (
-                                "so_hieu" not in docs[doc_id]
-                                and meta.get("so_hieu")
-                            ):
-                                docs[doc_id]["so_hieu"] = meta["so_hieu"]
-            except Exception:
-                continue
+        with self._kb_lock:
+            for col in (
+                self.local_collection,
+                self.gemini_collection,
+                self.legacy_collection,
+            ):
+                if col is None:
+                    continue
+                col_name = str(getattr(col, "name", id(col)))
+                try:
+                    results = col.get(include=["metadatas"])
+                    metas = results.get("metadatas") or []
+                    raw_ids = results.get("ids") or [
+                        f"{col_name}::{i}" for i in range(len(metas))
+                    ]
+                    for cid, meta in zip(raw_ids, metas, strict=False):
+                        if meta and "document_id" in meta:
+                            doc_id = str(meta["document_id"])
+                            seen_chunk_ids.setdefault(doc_id, set()).add(str(cid))
+                            if doc_id not in docs:
+                                entry: dict[str, Any] = {
+                                    "id": doc_id,
+                                    "title": meta.get("title", "Unknown Document"),
+                                    "source": meta.get("source_url")
+                                    or meta.get("file_path")
+                                    or meta.get("source")
+                                    or "Unknown",
+                                    "embedding_mode": meta.get(
+                                        "embedding_mode", "local_onnx"
+                                    ),
+                                    "physical_file": meta.get("physical_file"),
+                                    "chunk_count": 0,
+                                }
+                                if meta.get("loai_van_ban"):
+                                    entry["loai_van_ban"] = meta["loai_van_ban"]
+                                if meta.get("so_hieu"):
+                                    entry["so_hieu"] = meta["so_hieu"]
+                                docs[doc_id] = entry
+                            else:
+                                if (
+                                    "loai_van_ban" not in docs[doc_id]
+                                    and meta.get("loai_van_ban")
+                                ):
+                                    docs[doc_id]["loai_van_ban"] = meta["loai_van_ban"]
+                                if (
+                                    "so_hieu" not in docs[doc_id]
+                                    and meta.get("so_hieu")
+                                ):
+                                    docs[doc_id]["so_hieu"] = meta["so_hieu"]
+                except Exception:
+                    continue
         for doc_id, entry in docs.items():
             entry["chunk_count"] = len(seen_chunk_ids.get(doc_id, set()))
         return sorted(
@@ -1150,34 +1177,33 @@ class ChromaManager:
     def delete_document(self, document_id: str) -> None:
         """Deletes a document by ID across all Chroma collections and persistent SQLite FTS5."""
         collected_chunk_ids: list[str] = []
-        for col in (
-            self.local_collection,
-            self.gemini_collection,
-            self.legacy_collection,
-        ):
-            if col is None:
-                continue
-            try:
-                existing = col.get(where={"document_id": document_id})
-                target_ids = existing.get("ids") if existing else None
-                if target_ids:
-                    collected_chunk_ids.extend(target_ids)
-                    col.delete(ids=target_ids)
-            except Exception:
-                continue
-        if self.fts_index is not None:
-            try:
-                self.fts_index.delete_chunks(
-                    chunk_ids=collected_chunk_ids, document_id=document_id
-                )
-            except Exception:
-                pass
+        with self._kb_lock:
+            for col in (
+                self.local_collection,
+                self.gemini_collection,
+                self.legacy_collection,
+            ):
+                if col is None:
+                    continue
+                try:
+                    existing = col.get(where={"document_id": document_id})
+                    target_ids = existing.get("ids") if existing else None
+                    if target_ids:
+                        collected_chunk_ids.extend(target_ids)
+                        col.delete(ids=target_ids)
+                except Exception:
+                    continue
+            if self.fts_index is not None:
+                with contextlib.suppress(Exception):
+                    self.fts_index.delete_chunks(
+                        chunk_ids=collected_chunk_ids, document_id=document_id
+                    )
 
     def reindex_from_kb_dir(self, kb_dir: str | Path | None = None) -> dict[str, Any]:
         """Re-index all `.md` files in `KB/` or `kb_data/` into v3 E5 + SQLite FTS5."""
-        base_root = Path(__file__).resolve().parents[3]
+        default_kb = resolve_default_kb_dir(kb_dir)
         candidate_dirs = (
-            [Path(kb_dir)] if kb_dir else [base_root / "KB", base_root / "kb_data"]
+            [default_kb] if kb_dir else [default_kb, default_kb.parent / "kb_data"]
         )
 
         self.clear()
@@ -1242,7 +1268,8 @@ class ChromaManager:
 
         for col_name, col in collections_to_scan:
             try:
-                data = col.get(include=["documents", "metadatas"])
+                with self._kb_lock:
+                    data = col.get(include=["documents", "metadatas"])
             except Exception as e:
                 logger.warning(
                     "[ChromaManager] Failed to scan collection '%s' during audit: %s",
@@ -1292,31 +1319,33 @@ class ChromaManager:
         }
 
     def count(self) -> int:
-        return self.local_collection.count()
+        with self._kb_lock:
+            return self.local_collection.count()
 
     def clear(self) -> None:
-        self.client.delete_collection(self.collection_name)
-        if self.embedding_model == "all-MiniLM-L6-v2":
-            self.local_collection = self.client.get_or_create_collection(
-                name=self.COLLECTION_V2_LEGACY,
-                embedding_function=self.local_ef,
-                metadata={
-                    "description": "GoldPan Legacy v2 Knowledge Base",
-                    "embedding_model": "all-MiniLM-L6-v2",
-                    "dimension": 384,
-                    "schema_version": "2.1",
-                },
-            )
-        else:
-            self.local_collection = self.client.get_or_create_collection(
-                name=self.COLLECTION_V3,
-                embedding_function=self.local_ef,
-                metadata={
-                    "description": "GoldPan AI v3 Multilingual E5 Knowledge Base",
-                    "embedding_model": "intfloat/multilingual-e5-small",
-                    "dimension": 384,
-                    "schema_version": "3.0",
-                },
-            )
-            if self.fts_index is not None:
-                self.fts_index.clear()
+        with self._kb_lock:
+            self.client.delete_collection(self.collection_name)
+            if self.embedding_model == "all-MiniLM-L6-v2":
+                self.local_collection = self.client.get_or_create_collection(
+                    name=self.COLLECTION_V2_LEGACY,
+                    embedding_function=self.local_ef,
+                    metadata={
+                        "description": "GoldPan Legacy v2 Knowledge Base",
+                        "embedding_model": "all-MiniLM-L6-v2",
+                        "dimension": 384,
+                        "schema_version": "2.1",
+                    },
+                )
+            else:
+                self.local_collection = self.client.get_or_create_collection(
+                    name=self.COLLECTION_V3,
+                    embedding_function=self.local_ef,
+                    metadata={
+                        "description": "GoldPan AI v3 Multilingual E5 Knowledge Base",
+                        "embedding_model": "intfloat/multilingual-e5-small",
+                        "dimension": 384,
+                        "schema_version": "3.0",
+                    },
+                )
+                if self.fts_index is not None:
+                    self.fts_index.clear()

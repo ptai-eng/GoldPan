@@ -8,11 +8,7 @@ from urllib.parse import unquote, urlsplit
 
 from ..core.pipeline import GoldPanPipeline
 from ..core.schemas import FirewallReport
-from ..extractors.liteparse_wrapper import LiteParseExtractor
-from ..extractors.markitdown_wrapper import MarkItDownExtractor
-from ..extractors.web_extractor import HybridWebExtractor
 from ..filters.heuristic_filter import HeuristicFilter
-from ..filters.semantic_router import SemanticRouterFilter
 from ..formatters.markdown_formatter import AIFriendlyMarkdownFormatter
 
 VALID_FIREWALL_MODES = ("sanitize", "audit", "strict")
@@ -196,6 +192,8 @@ def _build_pipeline(
     progress_callback: ProgressCallback | None = None,
 ) -> GoldPanPipeline:
     if _is_url(source):
+        from ..extractors.web_extractor import HybridWebExtractor
+
         extractor = HybridWebExtractor(
             use_playwright_fallback=use_playwright_fallback,
             firewall_mode=firewall_mode,
@@ -204,14 +202,20 @@ def _build_pipeline(
     else:
         ext = os.path.splitext(source)[1].lower()
         if ext in [".txt", ".csv", ".json", ".md", ".xml"]:
+            from ..extractors.liteparse_wrapper import LiteParseExtractor
+
             extractor = LiteParseExtractor()
         else:
+            from ..extractors.markitdown_wrapper import MarkItDownExtractor
+
             extractor = MarkItDownExtractor(
                 api_key=api_key,
                 firewall_mode=firewall_mode,
                 enable_ocr=enable_ocr,
                 progress_callback=progress_callback,
             )
+
+    from ..filters.semantic_router import SemanticRouterFilter
 
     pipeline = GoldPanPipeline(extractor=extractor)
     pipeline.add_filter(HeuristicFilter())

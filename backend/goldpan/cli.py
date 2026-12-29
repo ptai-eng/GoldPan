@@ -11,11 +11,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from . import __version__
-from .bench.runner import GoldPanBenchRunner
-from .kb.chroma_manager import ChromaManager
-from .kb.onnx_embedder import collect_doctor_diagnostics
-from .mcp_server import GoldPanMCPServer
-from .scan import CodeScanner
+from .core.paths import DIST_NAME
 
 app = typer.Typer(
     name="goldpan",
@@ -68,6 +64,8 @@ def extract_cmd(
     ),
 ) -> None:
     """Extract clean AI-ready Markdown from any file or URL with Agent Context Firewall protection."""
+    from .mcp_server import GoldPanMCPServer
+
     server = GoldPanMCPServer()
     res = server.call_tool(
         "goldpan_extract",
@@ -158,6 +156,8 @@ def ingest_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Extract and ingest a document or URL directly into the Dual-Mode Knowledge Base."""
+    from .mcp_server import GoldPanMCPServer
+
     server = GoldPanMCPServer()
     server.chroma.prefer_local = local
     res = server.call_tool(
@@ -197,6 +197,8 @@ def search_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Search the local Knowledge Base using Hybrid RRF (Multilingual E5 ONNX + SQLite FTS5)."""
+    from .mcp_server import GoldPanMCPServer
+
     server = GoldPanMCPServer()
     res = server.call_tool(
         "goldpan_kb_search",
@@ -222,6 +224,8 @@ def kb_list_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """List all documents currently indexed in the Knowledge Base."""
+    from .mcp_server import GoldPanMCPServer
+
     server = GoldPanMCPServer()
     res = server.call_tool("goldpan_kb_list", {})
     payload = json.loads(res["content"][0]["text"])
@@ -256,6 +260,8 @@ def kb_delete_cmd(
     ),
 ) -> None:
     """Delete a document from ChromaDB and remove its physical KB/*.md mirror."""
+    from .mcp_server import GoldPanMCPServer
+
     server = GoldPanMCPServer()
     server.call_tool("goldpan_kb_delete", {"document_id": document_id})
     console.print(
@@ -271,6 +277,8 @@ def reindex_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Migrate/re-index Markdown documents into the v3 Multilingual E5 + SQLite FTS5 Knowledge Base."""
+    from .kb.chroma_manager import ChromaManager
+
     kb = ChromaManager()
     summary = kb.reindex_from_kb_dir(kb_dir=kb_dir)
     if as_json:
@@ -287,6 +295,8 @@ def audit_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Audit all chunks currently in the Knowledge Base for prompt injection signatures."""
+    from .kb.chroma_manager import ChromaManager
+
     kb = ChromaManager()
     report = kb.audit_kb()
     if as_json:
@@ -320,8 +330,9 @@ def audit_cmd(
 
 @app.command("scan")
 def scan_cmd(
-    target_dir: str = typer.Argument(
-        ".", help="Directory or repository to scan for prompt injection payloads."
+    targets: list[str] | None = typer.Argument(
+        None,
+        help="Directory, file, or multiple file paths to scan for prompt injection payloads (default: '.').",
     ),
     mode: str = typer.Option(
         "audit", "--mode", "-m", help="Firewall mode ('audit' or 'sanitize')."
@@ -379,16 +390,31 @@ def scan_cmd(
         )
         raise typer.Exit(code=2)
 
-    scanner = CodeScanner(
-        root_dir=target_dir,
-        mode=mode,
-        profile=profile,
-        out_dir=out_dir,
-        include_patterns=include,
-        exclude_patterns=exclude,
-        max_file_kb=max_file_kb,
-    )
-    report = scanner.scan()
+    from .scan import CodeScanner
+
+    eff_targets = targets if targets else ["."]
+    if len(eff_targets) == 1 and Path(eff_targets[0]).is_dir():
+        scanner = CodeScanner(
+            root_dir=eff_targets[0],
+            mode=mode,
+            profile=profile,
+            out_dir=out_dir,
+            include_patterns=include,
+            exclude_patterns=exclude,
+            max_file_kb=max_file_kb,
+        )
+        report = scanner.scan()
+    else:
+        scanner = CodeScanner(
+            root_dir=Path.cwd(),
+            mode=mode,
+            profile=profile,
+            out_dir=out_dir,
+            include_patterns=include,
+            exclude_patterns=exclude,
+            max_file_kb=max_file_kb,
+        )
+        report = scanner.scan_paths(eff_targets)
 
     if list_clean:
         output_text = "\n".join(report.clean_files)
@@ -428,6 +454,8 @@ def doctor_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Run hardware, ONNX Runtime Execution Provider, SQLite FTS5, and v2->v3 collection diagnostics."""
+    from .kb.onnx_embedder import collect_doctor_diagnostics
+
     diag = collect_doctor_diagnostics(device_override=device)
     if as_json:
         typer.echo(json.dumps(diag, ensure_ascii=False, indent=2))
@@ -464,6 +492,11 @@ def doctor_cmd(
         "Chroma Collections",
         f"v3={diag['v3_e5_chunks']} chunks | v2_legacy={diag['v2_legacy_chunks']} chunks",
     )
+    if diag.get("onnxruntime_conflict_warning"):
+        table.add_row(
+            "ORT Package Conflict",
+            f"[bold red]{diag['onnxruntime_conflict_warning']}[/bold red]",
+        )
     if diag.get("fallback_triggered"):
         table.add_row("Fallback Notice", f"[yellow]{diag['fallback_reason']}[/yellow]")
     if diag.get("migration_recommended"):
@@ -492,6 +525,8 @@ def ocr_cmd(
     ),
 ) -> None:
     """Run offline Vietnamese and multilingual OCR on scanned PDFs or image files."""
+    from .mcp_server import GoldPanMCPServer
+
     server = GoldPanMCPServer()
     res = server.call_tool(
         "goldpan_ocr", {"source": source, "dpi": dpi, "spotlight": spotlight}
@@ -556,6 +591,8 @@ def bench_cmd(
     ),
 ) -> None:
     """Run GoldPan Bench (Quad-Track: Firewall, Multilingual Retrieval, Repo Firewall, MCP Ergonomics)."""
+    from .bench.runner import GoldPanBenchRunner
+
     runner = GoldPanBenchRunner()
     results = runner.run_all(device_override=device)
     md_report = runner.format_markdown_report(results)
@@ -645,12 +682,191 @@ def bench_cmd(
             raise typer.Exit(code=1)
 
 
-@app.command("mcp")
-def mcp_cmd() -> None:
-    """Start the GoldPan Model Context Protocol (MCP) server over stdio."""
-    from .mcp_server import main as run_mcp
+mcp_app = typer.Typer(
+    name="mcp",
+    help="Run the GoldPan Model Context Protocol (MCP) server or install it into client configs.",
+    invoke_without_command=True,
+)
+app.add_typer(mcp_app, name="mcp")
 
-    run_mcp()
+
+@mcp_app.callback()
+def mcp_callback(
+    ctx: typer.Context,
+    transport: str = typer.Option(
+        "stdio",
+        "--transport",
+        help="Transport protocol: 'stdio' (default) or standalone 'http' (Streamable HTTP).",
+    ),
+    host: str = typer.Option("127.0.0.1", "--host", help="HTTP bind host."),
+    port: int = typer.Option(8765, "--port", help="HTTP bind port."),
+    path: str = typer.Option("/mcp", "--path", help="HTTP MCP endpoint path."),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        help="Bearer token for HTTP auth (prefer GOLDPAN_MCP_TOKEN env var).",
+    ),
+    allow_origin: list[str] | None = typer.Option(
+        None,
+        "--allow-origin",
+        help="Exact allowed Origin header for HTTP requests (repeatable).",
+    ),
+    allow_host: list[str] | None = typer.Option(
+        None,
+        "--allow-host",
+        help="Allowed Host header value for HTTP requests (repeatable).",
+    ),
+) -> None:
+    """Start the GoldPan MCP server over stdio (default) or standalone Streamable HTTP."""
+    transport_params = (
+        "transport",
+        "host",
+        "port",
+        "path",
+        "token",
+        "allow_origin",
+        "allow_host",
+    )
+    if ctx.invoked_subcommand is not None:
+        explicit = [
+            p
+            for p in transport_params
+            if (src := ctx.get_parameter_source(p)) is not None
+            and getattr(src, "name", None) != "DEFAULT"
+        ]
+        if explicit:
+            console.print(
+                f"[bold red]Error:[/bold red] Do not combine transport options ({', '.join(explicit)}) with subcommand '{ctx.invoked_subcommand}'."
+            )
+            raise typer.Exit(code=2)
+        return
+
+    norm_transport = transport.strip().lower()
+    if norm_transport not in ("stdio", "http"):
+        console.print(
+            f"[bold red]Error:[/bold red] Invalid --transport {transport!r}. Expected 'stdio' or 'http'."
+        )
+        raise typer.Exit(code=2)
+
+    from .mcp.server import main as run_mcp
+
+    argv: list[str] = ["--transport", norm_transport]
+    if norm_transport == "http":
+        argv.extend(["--host", host, "--port", str(port), "--path", path])
+        if token is not None:
+            argv.extend(["--token", token])
+        for origin in allow_origin or []:
+            argv.extend(["--allow-origin", origin])
+        for allowed_h in allow_host or []:
+            argv.extend(["--allow-host", allowed_h])
+    run_mcp(argv)
+
+
+@mcp_app.command("install")
+def mcp_install_cmd(
+    client: str = typer.Argument(
+        ...,
+        help="Target client: claude-desktop, claude-code, cursor, antigravity, vscode, windsurf.",
+    ),
+    scope: str = typer.Option("user", "--scope", help="Config scope: 'user' or 'project'."),
+    runner: str = typer.Option(
+        "auto", "--runner", help="Runner mode: 'auto', 'uvx', 'venv', or 'http'."
+    ),
+    url: str | None = typer.Option(
+        None, "--url", help="MCP HTTP endpoint URL when --runner http."
+    ),
+    allowed_root: list[str] | None = typer.Option(
+        None,
+        "--allowed-root",
+        help="Workspace root to enforce via GOLDPAN_ALLOWED_ROOTS (repeatable).",
+    ),
+    roots_mode: str | None = typer.Option(
+        None,
+        "--roots-mode",
+        help="Optional roots mode ('off', 'advisory', or 'enforce'; defaults to 'enforce' when --allowed-root is set).",
+    ),
+    name: str = typer.Option(DIST_NAME, "--name", help="Server entry name in client config."),
+    config_path: str | None = typer.Option(
+        None, "--config-path", help="Explicit config file path override."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview changes without writing to disk."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Install GoldPan MCP server entry into an IDE or desktop client configuration."""
+    from .mcp.installer import install_mcp_client
+
+    try:
+        res = install_mcp_client(
+            client,
+            scope=scope,
+            runner=runner,
+            url=url,
+            allowed_roots=allowed_root,
+            roots_mode=roots_mode,
+            name=name,
+            config_path=config_path,
+            dry_run=dry_run,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    verb = "Would install" if dry_run else "Installed"
+    console.print(
+        f"[bold green]✔ {verb}[/bold green] [cyan]{res['name']}[/cyan] for [yellow]{res['client']}[/yellow] -> {res['config_path']}"
+    )
+    if res.get("backup_path"):
+        console.print(f"  Backup: {res['backup_path']}")
+
+
+@mcp_app.command("uninstall")
+def mcp_uninstall_cmd(
+    client: str = typer.Argument(
+        ...,
+        help="Target client: claude-desktop, claude-code, cursor, antigravity, vscode, windsurf.",
+    ),
+    scope: str = typer.Option("user", "--scope", help="Config scope: 'user' or 'project'."),
+    name: str = typer.Option(DIST_NAME, "--name", help="Server entry name to remove."),
+    config_path: str | None = typer.Option(
+        None, "--config-path", help="Explicit config file path override."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview removal without writing to disk."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Remove GoldPan MCP server entry from an IDE or desktop client configuration."""
+    from .mcp.installer import uninstall_mcp_client
+
+    try:
+        res = uninstall_mcp_client(
+            client,
+            scope=scope,
+            name=name,
+            config_path=config_path,
+            dry_run=dry_run,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if not res["removed"]:
+        console.print(f"[yellow]Entry '{res['name']}' not found in {res['config_path']}.[/yellow]")
+        return
+    verb = "Would remove" if dry_run else "Removed"
+    console.print(
+        f"[bold green]✔ {verb}[/bold green] [cyan]{res['name']}[/cyan] from {res['config_path']}"
+    )
+    if res.get("backup_path"):
+        console.print(f"  Backup: {res['backup_path']}")
 
 
 @app.command("version")

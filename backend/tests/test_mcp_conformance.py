@@ -170,9 +170,9 @@ class TestToolsCatalogAndSchemas:
     def test_eleven_tools_annotations_and_valid_schemas(self, tmp_path: Path) -> None:
         server = _make_server(tmp_path)
         tools = server.get_tools()
-        assert len(tools) == 11
+        assert len(tools) == 14
         names = [t["name"] for t in tools]
-        assert len(set(names)) == 11
+        assert len(set(names)) == 14
         assert "goldpan_inspect_outline" in names
         assert "goldpan_read_slice" in names
 
@@ -808,9 +808,13 @@ class TestProgressiveDisclosure:
                 pages = [self.extract_from_image(None, page_index=i) for i in range(max_pages)]
                 return _FakePDFRes(pages)
 
-        monkeypatch.setattr(disc_mod, "is_scanned_pdf", lambda _p: (True, list(range(30)), 30))
         monkeypatch.setattr(
-            disc_mod, "render_pdf_page_to_image", lambda _p, page_index=0: object()
+            "goldpan.ocr.pdf_scanner.is_scanned_pdf",
+            lambda _p: (True, list(range(30)), 30),
+        )
+        monkeypatch.setattr(
+            "goldpan.ocr.pdf_scanner.render_pdf_page_to_image",
+            lambda _p, page_index=0: object(),
         )
         monkeypatch.setattr(
             disc_mod.AgentContextFirewall,

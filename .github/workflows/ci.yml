@@ -77,3 +77,132 @@ jobs:
           path: |
             BENCHMARK_REPORT.md
             benchmark_results.json
+
+  packaging-smoke:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build sdist and wheel & validate with twine
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --sdist --wheel
+          twine check dist/*
+
+      - name: Verify wheel manifest includes MCP server & benchmark datasets
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/goldpan-*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          required = [
+              "goldpan/mcp/server.py",
+              "goldpan/mcp/http_transport.py",
+              "goldpan/mcp/tasks.py",
+              "goldpan/mcp/installer.py",
+              "goldpan/core/paths.py",
+              "goldpan/bench/datasets/mcp_ergonomics_v3_4.json",
+          ]
+          missing = [r for r in required if r not in names]
+          assert not missing, f"Missing wheel entries: {missing}"
+          print(f"Wheel manifest verified: {wheels[0]} ({len(names)} entries)")
+          PY
+
+      - name: Bare-wheel isolated uvx smoke (no [kb])
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, json, os, subprocess, tempfile
+          wheel = os.path.abspath(glob.glob("dist/goldpan-*.whl")[0])
+          with tempfile.TemporaryDirectory() as tmp:
+              sarif_out = os.path.join(tmp, "out.sarif")
+              r_scan = subprocess.run(
+                  ["uvx", "--from", wheel, "goldpan", "scan", ".", "--format", "sarif", "--output", sarif_out],
+                  capture_output=True, text=True, check=False,
+              )
+              assert r_scan.returncode == 0, f"scan failed: {r_scan.stderr}"
+              assert os.path.isfile(sarif_out)
+              r_doc = subprocess.run(
+                  ["uvx", "--from", wheel, "goldpan", "doctor", "--json"],
+                  capture_output=True, text=True, check=False,
+              )
+              assert r_doc.returncode == 0, f"doctor failed: {r_doc.stderr}"
+              assert "Traceback" not in r_doc.stderr
+              diag = json.loads(r_doc.stdout)
+              assert "installed_onnxruntime_packages" in diag
+
+              msgs = [
+                  {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1.0"}}},
+                  {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                  {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                  {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "goldpan_kb_search", "arguments": {"query": "test"}}},
+              ]
+              inp = ("\n".join(json.dumps(m) for m in msgs) + "\n").encode("utf-8")
+              r_mcp = subprocess.run(
+                  ["uvx", "--from", wheel, "goldpan-mcp"],
+                  input=inp, capture_output=True, check=False,
+              )
+              assert r_mcp.returncode == 0, f"goldpan-mcp failed: {r_mcp.stderr.decode('utf-8', 'replace')}"
+              lines = [ln for ln in r_mcp.stdout.decode("utf-8").splitlines() if ln.strip()]
+              assert len(lines) == 3, f"Expected 3 JSON-RPC responses (0 for notification), got {len(lines)}: {lines}"
+              parsed = [json.loads(ln) for ln in lines]
+              assert len(parsed[1]["result"]["tools"]) == 14
+              kb_res = parsed[2]["result"]
+              assert kb_res["isError"] is True
+              kb_err = json.loads(kb_res["content"][0]["text"])["error"]
+              assert "goldpan[kb]" in kb_err and "Traceback" not in kb_err
+              print("Bare-wheel uvx smoke passed!")
+          PY
+
+      - name: Wheel [http] extra smoke test
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, os, subprocess
+          wheel = os.path.abspath(glob.glob("dist/goldpan-*.whl")[0])
+          res = subprocess.run(
+              ["uvx", "--from", f"{wheel}[http]", "goldpan", "mcp", "--help"],
+              capture_output=True, text=True, check=False,
+          )
+          assert res.returncode == 0, f"http extra help failed: {res.stderr}"
+          assert "--transport" in res.stdout
+          print("[http] extra smoke passed!")
+          PY
+
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Build local wheel for action smoke test
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+      - name: Run GoldPan composite action locally
+        uses: ./
+        with:
+          path: "."
+          profile: "code"
+          fail-on-risk: "0.70"
+          output: "smoke.sarif"
+          upload-sarif: "false"
+          package: "."

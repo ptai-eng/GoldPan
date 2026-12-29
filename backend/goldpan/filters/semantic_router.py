@@ -2,9 +2,7 @@ import concurrent.futures
 import logging
 import re
 
-from google import genai
-from google.genai import types
-
+from ..core.paths import require_extra
 from goldpan.core.schemas import FilteredContent, RawContent
 
 logger = logging.getLogger(__name__)
@@ -70,6 +68,10 @@ class SemanticRouterFilter:
         self.api_key = api_key
 
         if self.use_api and self.api_key:
+            try:
+                from google import genai
+            except ImportError:
+                require_extra("google-genai", "ui", "Gemini Semantic Router")
             self.client = genai.Client(api_key=self.api_key)
             self.model_name = "gemini-2.5-flash"
         else:
@@ -153,6 +155,8 @@ Just output the clean Markdown text."""
 
         def process_chunk(idx: int, chunk: str):
             try:
+                from google.genai import types
+
                 response = self.client.models.generate_content(
                     model=self.model_name,
                     contents=f"{system_prompt}\n\n=== RAW DOCUMENT CHUNK START ===\n{chunk}\n=== RAW DOCUMENT CHUNK END ===",

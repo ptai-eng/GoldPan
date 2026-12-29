@@ -1,13 +1,30 @@
 """Image preprocessing pipeline for offline Vietnamese & document OCR."""
 
+from __future__ import annotations
+
+import contextlib
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+from ..core.paths import require_extra
+
+if TYPE_CHECKING:
+    from PIL import Image
+
+
+def _require_pil():
+    try:
+        from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+    except ImportError:
+        require_extra("Pillow", "ocr", "offline image preprocessing and OCR")
+    return Image, ImageEnhance, ImageFilter, ImageOps
 
 
 def load_image(image_input: str | Path | Image.Image) -> Image.Image:
     """Load image from file path or return existing PIL Image instance in RGB (closing file handles immediately)."""
+    Image, _, _, ImageOps = _require_pil()
     if isinstance(image_input, (str, Path)):
         with Image.open(str(image_input)) as raw_img:
             try:
@@ -26,10 +43,8 @@ def load_image(image_input: str | Path | Image.Image) -> Image.Image:
         raise TypeError(f"Expected str, Path, or Image.Image, got {type(image_input)}")
 
     # Handle EXIF orientation tags automatically
-    try:
+    with contextlib.suppress(Exception):
         img = ImageOps.exif_transpose(img)
-    except Exception:
-        pass
 
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
@@ -38,12 +53,14 @@ def load_image(image_input: str | Path | Image.Image) -> Image.Image:
 
 def enhance_contrast(img: Image.Image, factor: float = 1.8) -> Image.Image:
     """Enhance document image contrast for crisp text glyph detection."""
+    _, ImageEnhance, _, _ = _require_pil()
     enhancer = ImageEnhance.Contrast(img)
     return enhancer.enhance(factor)
 
 
 def sharpen_text(img: Image.Image) -> Image.Image:
     """Apply unsharp mask filter to sharpen glyph boundaries without adding ringing."""
+    _, _, ImageFilter, _ = _require_pil()
     return img.filter(ImageFilter.UnsharpMask(radius=1.5, percent=150, threshold=3))
 
 
@@ -95,6 +112,7 @@ def binarize_adaptive(
     R = 128.0
     thresh = mean * (1.0 + float(k) * ((std / R) - 1.0))
     binary = np.where(arr > thresh, 255, 0).astype(np.uint8)
+    Image, _, _, _ = _require_pil()
     return Image.fromarray(binary, mode="L")
 
 
@@ -111,6 +129,7 @@ def preprocess_ocr_image(
     4. Contrast boost and subtle text sharpening
     5. Optional adaptive binarization
     """
+    Image, _, _, ImageOps = _require_pil()
     img = load_image(image_input)
 
     # Upscale low-res images for improved character recognition

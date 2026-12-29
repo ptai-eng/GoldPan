@@ -43,11 +43,20 @@ class RepoWalker:
         include_patterns: list[str] | None = None,
         exclude_patterns: list[str] | None = None,
         max_file_kb: int = 1024,
+        allowed_binary_extensions: frozenset[str] | None = None,
     ) -> None:
         self.root_dir = Path(root_dir).resolve()
         self.include_patterns = include_patterns or []
         self.exclude_patterns = exclude_patterns or []
         self.max_file_bytes = max_file_kb * 1024
+        self.allowed_binary_extensions: frozenset[str] | None = (
+            frozenset(
+                ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+                for ext in allowed_binary_extensions
+            )
+            if allowed_binary_extensions is not None
+            else None
+        )
 
         self.root_spec = self._load_root_gitignore()
         self.user_include_spec = (
@@ -192,8 +201,12 @@ class RepoWalker:
                     residual_unknowns.append(f"Unreadable file metadata: {rel_posix}")
                     continue
 
-                # 6. Check binary
-                if is_binary_file(full_path):
+                # 6. Check binary (bypass only for explicitly allowlisted rich doc extensions)
+                ext_lower = full_path.suffix.lower()
+                if (
+                    self.allowed_binary_extensions is None
+                    or ext_lower not in self.allowed_binary_extensions
+                ) and is_binary_file(full_path):
                     files_skipped += 1
                     residual_unknowns.append(f"Skipped binary file: {rel_posix}")
                     continue

@@ -1,0 +1,17 @@
+repos:
+  - repo: https://github.com/ptai-eng/GoldPan
+    rev: v3.5.0
+    hooks:
+      - id: goldpan-scan
+        name: GoldPan Prompt-Injection Scan (changed files)
+        entry: goldpan scan --profile code --fail-on-risk 0.70
+        language: python
+        types: [text]
+        pass_filenames: true
+      - id: goldpan-scan-repo
+        name: GoldPan Full Repository Scan
+        entry: goldpan scan . --profile code --fail-on-risk 0.70
+        language: python
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

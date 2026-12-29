@@ -8,7 +8,6 @@ from typing import Any
 
 from ..core.schemas import FirewallReport
 from ..firewall.context_firewall import AgentContextFirewall, build_provenance_meta
-from ..kb.onnx_embedder import collect_doctor_diagnostics
 from .disclosure import DocumentHandleCache, _collect_kb_chunks, load_document
 from .helpers import (
     ResourceNotFoundError,
@@ -154,6 +153,7 @@ def read_resource(
     roots_guard: WorkspaceRootsGuard,
     get_ocr_engine: Callable[[str], Any],
     api_key: str | None = None,
+    persist_directory: str | None = None,
 ) -> dict[str, Any]:
     """Read a validated GoldPan resource URI.
 
@@ -168,10 +168,11 @@ def read_resource(
     except ValueError as exc:
         raise ResourceNotFoundError(str(exc)) from exc
 
-    # 1. goldpan://doctor/status
+    # 1. goldpan://doctor/status (never call get_chroma() so bare wheels succeed cleanly)
     if route == ("doctor", "status"):
-        chroma = get_chroma()
-        diag = collect_doctor_diagnostics(persist_dir=chroma.persist_directory)
+        from ..kb.onnx_embedder import collect_doctor_diagnostics
+
+        diag = collect_doctor_diagnostics(persist_dir=persist_directory)
         return {
             "contents": [
                 {

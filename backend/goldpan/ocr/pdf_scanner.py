@@ -1,8 +1,14 @@
 """Scanned PDF detector and high-speed page rasterizer using pypdfium2 / pdfplumber."""
 
-from pathlib import Path
+from __future__ import annotations
 
-from PIL import Image
+import contextlib
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 try:
     import pypdfium2 as pdfium
@@ -79,14 +85,10 @@ def is_scanned_pdf(
                     page = pdf[idx]
                     textpage = page.get_textpage()
                     txt = textpage.get_text_range() or ""
-                    try:
+                    with contextlib.suppress(Exception):
                         textpage.close()
-                    except Exception:
-                        pass
-                    try:
+                    with contextlib.suppress(Exception):
                         page.close()
-                    except Exception:
-                        pass
                     if len(txt.strip()) < char_threshold_per_page:
                         scanned_pages.append(idx)
                 is_scanned = len(scanned_pages) >= max(1, sample_count // 2)
@@ -121,10 +123,8 @@ def render_pdf_page_to_image(
                     )
                 page = pdf[page_index]
                 pil_image = page.render(scale=scale).to_pil()
-                try:
+                with contextlib.suppress(Exception):
                     page.close()
-                except Exception:
-                    pass
                 return pil_image
         except Exception:
             pass
@@ -142,7 +142,7 @@ def render_pdf_page_to_image(
         except Exception as exc:
             raise RuntimeError(
                 f"Failed to render PDF page {page_index} using pdfplumber: {exc}"
-            )
+            ) from exc
 
     raise RuntimeError(
         "Neither pypdfium2 nor pdfplumber is available to render PDF pages."
@@ -153,32 +153,49 @@ def render_all_pdf_pages(
     file_path: str | Path,
     max_pages: int = 20,
     dpi: int = 200,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[tuple[int, Image.Image]]:
     """Render all (or up to max_pages) pages of a PDF into PIL Images."""
     path_str = str(file_path)
     images: list[tuple[int, Image.Image]] = []
 
     if pdfium is not None:
+        pdf_doc = None
+        fallback_to_pdfplumber = False
         try:
-            with pdfium.PdfDocument(path_str) as pdf:
-                count = min(len(pdf), max_pages) if max_pages > 0 else len(pdf)
-                scale = float(dpi) / 72.0
-                for idx in range(count):
-                    page = pdf[idx]
+            pdf_doc = pdfium.PdfDocument(path_str)
+            count = min(len(pdf_doc), max_pages) if max_pages > 0 else len(pdf_doc)
+            scale = float(dpi) / 72.0
+            for idx in range(count):
+                if cancel_check is not None:
+                    cancel_check()
+                try:
+                    page = pdf_doc[idx]
                     img = page.render(scale=scale).to_pil()
                     images.append((idx, img))
-                    try:
+                    with contextlib.suppress(Exception):
                         page.close()
-                    except Exception:
-                        pass
+                except Exception:
+                    fallback_to_pdfplumber = True
+                    images.clear()
+                    break
+            if not fallback_to_pdfplumber:
                 return images
-        except Exception:
-            pass
+        except Exception as exc:
+            if type(exc).__name__ == "RequestCancelledError":
+                raise
+            images.clear()
+        finally:
+            if pdf_doc is not None:
+                with contextlib.suppress(Exception):
+                    pdf_doc.close()
 
     if pdfplumber is not None:
         with pdfplumber.open(path_str) as pdf:
             count = min(len(pdf.pages), max_pages) if max_pages > 0 else len(pdf.pages)
             for idx in range(count):
+                if cancel_check is not None:
+                    cancel_check()
                 img = pdf.pages[idx].to_image(resolution=dpi).original
                 images.append((idx, img))
             return images

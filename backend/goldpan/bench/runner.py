@@ -11,9 +11,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator
-
 from .. import __version__
+from ..core.paths import require_extra
 from ..firewall.context_firewall import AgentContextFirewall
 from ..kb.chroma_manager import ChromaManager
 from ..kb.onnx_embedder import select_onnx_providers
@@ -509,6 +508,10 @@ class GoldPanBenchRunner:
                 allowed_roots=[ws_root],
                 roots_mode="enforce",
             )
+            try:
+                from jsonschema import Draft202012Validator
+            except ImportError:
+                require_extra("jsonschema", "bench", "Track D MCP schema validation")
             schemas_by_name = {
                 t["name"]: Draft202012Validator(t["outputSchema"])
                 for t in server.get_tools()

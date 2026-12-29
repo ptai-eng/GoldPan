@@ -96,7 +96,7 @@ def test_mcp_stdio_zero_stdout_pollution(tmp_path: Path) -> None:
 
     assert set(by_id) == {1, 2, 3, 4}
     assert by_id[1]["result"]["serverInfo"]["name"] == "goldpan-mcp"
-    assert len(by_id[2]["result"]["tools"]) == 11
+    assert len(by_id[2]["result"]["tools"]) == 14
     assert "content" in by_id[3]["result"]
     assert by_id[4]["error"]["code"] == -32002
 
@@ -146,10 +146,6 @@ def test_doctor_and_chroma_default_dir_parity(
             return None
         return orig_makedirs(name, *args, **kwargs)
 
-    monkeypatch.setattr(
-        "goldpan.kb.chroma_manager.chromadb.PersistentClient",
-        lambda path: fake_client,
-    )
     monkeypatch.setattr("goldpan.kb.chroma_manager.SQLiteFTS5Index", MagicMock())
     monkeypatch.setattr("goldpan.kb.chroma_manager.os.makedirs", guard_makedirs)
     monkeypatch.setattr("chromadb.PersistentClient", lambda path: fake_client)

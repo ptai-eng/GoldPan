@@ -3,6 +3,24 @@
 import json
 from typing import Any
 
+from .protocol import version_gte
+
+ASYNC_CAPABLE_TOOLS: frozenset[str] = frozenset(
+    {"goldpan_ocr", "goldpan_scan_repo", "goldpan_kb_ingest_dir"}
+)
+
+ASYNC_TASK_HANDLE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "task_id": {"type": "string"},
+        "status": {"type": "string", "enum": ["queued", "running"]},
+        "poll_tool": {"type": "string", "const": "goldpan_task_status"},
+        "poll_interval_ms": {"type": "integer", "minimum": 100},
+    },
+    "required": ["task_id", "status", "poll_tool", "poll_interval_ms"],
+    "additionalProperties": False,
+}
+
 FIREWALL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -93,9 +111,14 @@ def _annotations(
     }
 
 
-def get_tool_definitions() -> list[dict[str, Any]]:
-    """Return full MCP tool definitions for all 11 GoldPan tools."""
-    return [
+def get_tool_definitions(
+    protocol_version: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return full MCP tool definitions for all 14 GoldPan tools."""
+    include_task_execution = protocol_version is None or version_gte(
+        protocol_version, "2025-11-25"
+    )
+    tools: list[dict[str, Any]] = [
         {
             "name": "goldpan_extract",
             "title": "Extract Document or URL",
@@ -602,45 +625,58 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "default": False,
                         "description": "Wrap OCR markdown in <untrusted_document_content> XML spotlight tags.",
                     },
+                    "async_mode": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Run asynchronously and return a pollable task handle instead of waiting.",
+                    },
                 },
                 "required": ["source"],
             },
             "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string"},
-                    "text": {"type": "string"},
-                    "ocr": {
+                "oneOf": [
+                    {
                         "type": "object",
                         "properties": {
-                            "backend": {"type": "string"},
-                            "duration_ms": {"type": "number"},
-                            "is_scanned": {"type": "boolean"},
-                            "avg_confidence": {"type": "number"},
-                            "pages_count": {"type": "integer"},
-                            "total_pages": {"type": "integer"},
-                            "truncated_pages": {"type": "integer"},
-                            "confidence": {"type": "number"},
-                            "lines_count": {"type": "integer"},
+                            "source": {"type": "string"},
+                            "text": {"type": "string"},
+                            "ocr": {
+                                "type": "object",
+                                "properties": {
+                                    "backend": {"type": "string"},
+                                    "duration_ms": {"type": "number"},
+                                    "is_scanned": {"type": "boolean"},
+                                    "avg_confidence": {"type": "number"},
+                                    "pages_count": {"type": "integer"},
+                                    "total_pages": {"type": "integer"},
+                                    "truncated_pages": {"type": "integer"},
+                                    "confidence": {"type": "number"},
+                                    "lines_count": {"type": "integer"},
+                                },
+                                "required": ["backend", "duration_ms"],
+                                "additionalProperties": True,
+                            },
+                            "firewall": FIREWALL_SCHEMA,
+                            "coverage": COVERAGE_SCHEMA,
+                            "residual_unknowns": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "_meta": PROVENANCE_META_SCHEMA,
                         },
-                        "required": ["backend", "duration_ms"],
+                        "required": [
+                            "source",
+                            "text",
+                            "ocr",
+                            "firewall",
+                            "coverage",
+                            "residual_unknowns",
+                            "_meta",
+                        ],
                         "additionalProperties": True,
                     },
-                    "firewall": FIREWALL_SCHEMA,
-                    "coverage": COVERAGE_SCHEMA,
-                    "residual_unknowns": {"type": "array", "items": {"type": "string"}},
-                    "_meta": PROVENANCE_META_SCHEMA,
-                },
-                "required": [
-                    "source",
-                    "text",
-                    "ocr",
-                    "firewall",
-                    "coverage",
-                    "residual_unknowns",
-                    "_meta",
-                ],
-                "additionalProperties": True,
+                    ASYNC_TASK_HANDLE_SCHEMA,
+                ]
             },
         },
         {
@@ -701,28 +737,38 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "maximum": 50000,
                         "description": "Maximum estimated tokens to return in summary mode.",
                     },
+                    "async_mode": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Run asynchronously and return a pollable task handle instead of waiting.",
+                    },
                 },
             },
             "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "detail": {"type": "string", "enum": ["summary", "complete"]},
-                    "profile": {"type": "string"},
-                    "files_scanned": {"type": "integer"},
-                    "is_suspicious": {"type": "boolean"},
-                    "coverage": COVERAGE_SCHEMA,
-                    "export_file": {"type": "string"},
-                    "summary": {"type": "string"},
-                    "findings_count": {"type": "integer"},
-                },
-                "required": [
-                    "detail",
-                    "profile",
-                    "files_scanned",
-                    "is_suspicious",
-                    "coverage",
-                ],
-                "additionalProperties": True,
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "detail": {"type": "string", "enum": ["summary", "complete"]},
+                            "profile": {"type": "string"},
+                            "files_scanned": {"type": "integer"},
+                            "is_suspicious": {"type": "boolean"},
+                            "coverage": COVERAGE_SCHEMA,
+                            "export_file": {"type": "string"},
+                            "summary": {"type": "string"},
+                            "findings_count": {"type": "integer"},
+                        },
+                        "required": [
+                            "detail",
+                            "profile",
+                            "files_scanned",
+                            "is_suspicious",
+                            "coverage",
+                        ],
+                        "additionalProperties": True,
+                    },
+                    ASYNC_TASK_HANDLE_SCHEMA,
+                ]
             },
         },
         {
@@ -900,7 +946,250 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": True,
             },
         },
+        {
+            "name": "goldpan_task_status",
+            "title": "Check Async Task Status",
+            "description": (
+                "Inspect progress, status, error, and (when completed) result payload "
+                "of a background async task created by async_mode=True or params.task."
+            ),
+            "annotations": _annotations(
+                "Check Async Task Status",
+                read_only=True,
+                destructive=False,
+                idempotent=True,
+                open_world=False,
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Async task identifier."},
+                    "include_result": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Include full task result payload when status is 'completed'.",
+                    },
+                },
+                "required": ["task_id"],
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "tool_name": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "queued",
+                            "running",
+                            "completed",
+                            "failed",
+                            "cancelled",
+                        ],
+                    },
+                    "progress": {"type": "number"},
+                    "total": {"type": ["number", "null"]},
+                    "status_message": {"type": ["string", "null"]},
+                    "created_at": {"type": "string"},
+                    "updated_at": {"type": "string"},
+                    "ttl_ms": {"type": "integer"},
+                    "cancel_requested": {"type": "boolean"},
+                    "result_truncated": {"type": "boolean"},
+                    "error": {"type": ["object", "null"]},
+                    "result": {"type": ["object", "null"]},
+                },
+                "required": [
+                    "task_id",
+                    "tool_name",
+                    "status",
+                    "progress",
+                    "created_at",
+                    "updated_at",
+                    "ttl_ms",
+                    "cancel_requested",
+                    "result_truncated",
+                ],
+                "additionalProperties": True,
+            },
+        },
+        {
+            "name": "goldpan_task_cancel",
+            "title": "Cancel Async Task",
+            "description": "Request cooperative cancellation of a queued or running async task.",
+            "annotations": _annotations(
+                "Cancel Async Task",
+                read_only=False,
+                destructive=False,
+                idempotent=True,
+                open_world=False,
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Async task identifier."},
+                },
+                "required": ["task_id"],
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "tool_name": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "queued",
+                            "running",
+                            "completed",
+                            "failed",
+                            "cancelled",
+                        ],
+                    },
+                    "cancel_requested": {"type": "boolean"},
+                    "updated_at": {"type": "string"},
+                },
+                "required": [
+                    "task_id",
+                    "tool_name",
+                    "status",
+                    "cancel_requested",
+                    "updated_at",
+                ],
+                "additionalProperties": True,
+            },
+        },
+        {
+            "name": "goldpan_kb_ingest_dir",
+            "title": "Bulk Ingest Directory into Knowledge Base",
+            "description": (
+                "Walk a local directory (respecting .gitignore, WorkspaceRootsGuard, size and file caps), "
+                "sanitize each file via AgentContextFirewall, and ingest into the Knowledge Base. "
+                "Accepts .pdf and .docx by default (enable_ocr=False skips image-only PDFs with NO_TEXT_LAYER; "
+                "set enable_ocr=True to OCR scanned PDFs and images)."
+            ),
+            "annotations": _annotations(
+                "Bulk Ingest Directory into Knowledge Base",
+                read_only=False,
+                destructive=False,
+                idempotent=True,
+                open_world=False,
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Local directory path to walk and ingest.",
+                    },
+                    "include": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional include glob patterns.",
+                    },
+                    "exclude": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional exclude glob patterns.",
+                    },
+                    "max_file_kb": {
+                        "type": "integer",
+                        "default": 2048,
+                        "minimum": 1,
+                        "description": "Max individual file size in KB.",
+                    },
+                    "max_files": {
+                        "type": "integer",
+                        "default": 200,
+                        "minimum": 1,
+                        "maximum": 2000,
+                        "description": "Max number of files to process.",
+                    },
+                    "firewall_mode": {
+                        "type": "string",
+                        "enum": ["sanitize", "audit", "strict"],
+                        "default": "sanitize",
+                        "description": "Firewall mode applied per file.",
+                    },
+                    "enable_ocr": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Enable OCR for scanned PDFs and include raster images.",
+                    },
+                    "prefer_local": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Use local ONNX embeddings (default True).",
+                    },
+                    "async_mode": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Run asynchronously and return a pollable task handle instead of waiting.",
+                    },
+                },
+                "required": ["path"],
+            },
+            "outputSchema": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "files_ingested": {"type": "integer"},
+                            "chunks_indexed": {"type": "integer"},
+                            "skipped_files": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "reason": {"type": "string"},
+                                    },
+                                    "required": ["path", "reason"],
+                                },
+                            },
+                            "failed_files": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "error": {"type": "string"},
+                                    },
+                                    "required": ["path", "error"],
+                                },
+                            },
+                            "firewall": FIREWALL_SCHEMA,
+                            "coverage": COVERAGE_SCHEMA,
+                            "residual_unknowns": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "_meta": PROVENANCE_META_SCHEMA,
+                        },
+                        "required": [
+                            "path",
+                            "files_ingested",
+                            "chunks_indexed",
+                            "skipped_files",
+                            "failed_files",
+                            "firewall",
+                            "coverage",
+                            "residual_unknowns",
+                            "_meta",
+                        ],
+                        "additionalProperties": True,
+                    },
+                    ASYNC_TASK_HANDLE_SCHEMA,
+                ]
+            },
+        },
     ]
+
+    if include_task_execution:
+        for tool in tools:
+            if tool["name"] in ASYNC_CAPABLE_TOOLS:
+                tool["execution"] = {"taskSupport": "optional"}
+    return tools
 
 
 TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in get_tool_definitions())

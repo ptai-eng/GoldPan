@@ -9,14 +9,13 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+from ..core.exceptions import PromptInjectionBlockedError
 from ..core.schemas import FirewallReport
 from ..firewall.context_firewall import (
     AgentContextFirewall,
     build_provenance_meta,
     spotlight_untrusted_content,
 )
-from ..kb.chroma_manager import compute_document_id
-from ..kb.onnx_embedder import collect_doctor_diagnostics
 from .disclosure import DocumentHandleCache
 from .helpers import (
     ProgressCallback,
@@ -154,6 +153,8 @@ def handle_extract(
 
     ingested_info = None
     if ingest_to_kb:
+        from ..kb.ids import compute_document_id
+
         chroma = get_chroma()
         title = result.doc_info.title or os.path.basename(source)
         doc_id = compute_document_id(full_text, source)
@@ -226,6 +227,8 @@ def handle_kb_ingest(
     clean_markdown, fw_report = AgentContextFirewall(mode=firewall_mode).process_text(
         markdown
     )
+    from ..kb.ids import compute_document_id
+
     doc_id = compute_document_id(clean_markdown, source)
     physical_path = _save_physical_kb_file(kb_dir, doc_id, source, clean_markdown)
     meta = {
@@ -494,10 +497,14 @@ def handle_kb_audit(
 
 def handle_doctor(
     *,
-    get_chroma: Callable[[], Any],
+    persist_directory: str | None = None,
+    get_chroma: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
-    chroma = get_chroma()
-    diag = collect_doctor_diagnostics(persist_dir=chroma.persist_directory)
+    """Return runtime/hardware diagnostics without forcing ChromaDB initialization."""
+    del get_chroma  # Intentionally unused: doctor must succeed on bare wheels without [kb].
+    from ..kb.onnx_embedder import collect_doctor_diagnostics
+
+    diag = collect_doctor_diagnostics(persist_dir=persist_directory)
     return build_tool_result(diag)
 
 
@@ -731,3 +738,282 @@ def handle_scan_repo(
     prov_meta["provenance"]["tool"] = "goldpan_scan_repo"
     prov_meta["provenance"]["coverage"] = coverage_dict
     return build_tool_result(payload, meta=prov_meta)
+
+
+def prevalidate_tool_roots(
+    tool_name: str,
+    arguments: dict[str, Any],
+    roots_guard: WorkspaceRootsGuard,
+) -> None:
+    """Synchronously validate workspace roots before enqueueing async execution."""
+    if tool_name == "goldpan_ocr":
+        source = str(arguments.get("source", "")).strip()
+        if not source or "\x00" in source:
+            raise ValueError("Invalid 'source' parameter.")
+        roots_guard.validate_path(source)
+    elif tool_name == "goldpan_scan_repo":
+        target = str(arguments.get("path", ".")).strip()
+        roots_guard.validate_path(target)
+    elif tool_name == "goldpan_kb_ingest_dir":
+        target = str(arguments.get("path", "")).strip()
+        if not target or "\x00" in target:
+            raise ValueError("Invalid 'path' parameter.")
+        roots_guard.validate_path(target)
+
+
+def handle_task_status(
+    arguments: dict[str, Any],
+    *,
+    task_manager: Any,
+    owner_scope: str = "default",
+) -> dict[str, Any]:
+    task_id = str(arguments.get("task_id", "")).strip()
+    if not task_id:
+        raise ValueError("'task_id' is required.")
+    include_result = bool(arguments.get("include_result", True))
+    task = task_manager.get_task(task_id, owner_scope=owner_scope)
+    return build_tool_result(
+        task_manager.to_status_payload(task, include_result=include_result)
+    )
+
+
+def handle_task_cancel(
+    arguments: dict[str, Any],
+    *,
+    task_manager: Any,
+    owner_scope: str = "default",
+) -> dict[str, Any]:
+    task_id = str(arguments.get("task_id", "")).strip()
+    if not task_id:
+        raise ValueError("'task_id' is required.")
+    task = task_manager.cancel_task(task_id, owner_scope=owner_scope)
+    return build_tool_result(
+        {
+            "task_id": task["task_id"],
+            "tool_name": task["tool_name"],
+            "status": task["status"],
+            "cancel_requested": task["cancel_requested"],
+            "updated_at": task["updated_at"],
+        }
+    )
+
+
+_DEFAULT_INGEST_BINARY_EXTS = frozenset({".pdf", ".docx"})
+_OCR_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_MAX_FAILED_FILES_REPORTED = 50
+_MAX_SKIPPED_FILES_REPORTED = 200
+
+
+def handle_kb_ingest_dir(
+    arguments: dict[str, Any],
+    *,
+    kb_dir: str,
+    api_key: str | None,
+    get_chroma: Callable[[], Any],
+    doc_cache: DocumentHandleCache,
+    roots_guard: WorkspaceRootsGuard,
+    get_ocr_engine: Callable[[str], Any],
+    progress_callback: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Walk a local directory, sanitize via firewall, skip scanned PDFs without text layer, and ingest."""
+    del get_ocr_engine  # OCR runs through MarkItDownExtractor when enable_ocr=True.
+    raw_path = str(arguments.get("path", "")).strip()
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError("Invalid 'path' parameter.")
+
+    resolved_dir, advisory_warnings = roots_guard.validate_path(raw_path)
+    if not resolved_dir.exists() or not resolved_dir.is_dir():
+        raise FileNotFoundError(f"Directory not found: {resolved_dir}")
+
+    include = arguments.get("include")
+    exclude = arguments.get("exclude")
+    max_file_kb = int(arguments.get("max_file_kb", 2048))
+    if max_file_kb < 1:
+        raise ValueError("'max_file_kb' must be >= 1.")
+    max_files = int(arguments.get("max_files", 200))
+    if max_files < 1 or max_files > 2000:
+        raise ValueError("'max_files' must be between 1 and 2000.")
+    firewall_mode = _validate_firewall_mode(arguments.get("firewall_mode", "sanitize"))
+    enable_ocr = bool(arguments.get("enable_ocr", False))
+    prefer_local = bool(arguments.get("prefer_local", True))
+
+    allowed_binary = (
+        _DEFAULT_INGEST_BINARY_EXTS | _OCR_IMAGE_EXTS
+        if enable_ocr
+        else _DEFAULT_INGEST_BINARY_EXTS
+    )
+    from ..kb.ids import compute_document_id
+    from ..scan.walker import RepoWalker
+
+    walker = RepoWalker(
+        root_dir=resolved_dir,
+        include_patterns=include,
+        exclude_patterns=exclude,
+        max_file_kb=max_file_kb,
+        allowed_binary_extensions=allowed_binary,
+    )
+    check_cancelled = getattr(progress_callback, "check_cancelled", None)
+
+    files_ingested = 0
+    chunks_indexed = 0
+    skipped_files: list[dict[str, str]] = []
+    skipped_total = 0
+    failed_files: list[dict[str, str]] = []
+    failed_total = 0
+    fw_reports: list[FirewallReport] = []
+    residual_unknowns: list[str] = list(advisory_warnings)
+    walker_skipped = 0
+    walker_unknowns: list[str] = []
+    cap_hit = False
+    processed_count = 0
+    chroma: Any = None
+
+    def _record_skip(rel_posix: str, reason: str) -> None:
+        nonlocal skipped_total
+        skipped_total += 1
+        if len(skipped_files) < _MAX_SKIPPED_FILES_REPORTED:
+            skipped_files.append({"path": rel_posix, "reason": reason})
+
+    def _record_fail(rel_posix: str, err: str) -> None:
+        nonlocal failed_total
+        failed_total += 1
+        if len(failed_files) < _MAX_FAILED_FILES_REPORTED:
+            failed_files.append({"path": rel_posix, "error": err})
+
+    gen = walker.walk()
+    while True:
+        try:
+            full_path, rel_posix = next(gen)
+        except StopIteration as stop:
+            if stop.value:
+                walker_skipped, walker_unknowns = stop.value
+            break
+
+        if callable(check_cancelled):
+            check_cancelled()
+
+        if processed_count >= max_files:
+            cap_hit = True
+            residual_unknowns.append(
+                f"Stopped after max_files={max_files}; remaining files were not ingested."
+            )
+            break
+        processed_count += 1
+
+        try:
+            if not is_path_within_dir(full_path, resolved_dir):
+                _record_skip(rel_posix, "OUTSIDE_ROOT_DIR")
+                continue
+            validated_file, file_adv = roots_guard.validate_path(full_path)
+            if file_adv:
+                residual_unknowns.extend(file_adv)
+            file_str = str(validated_file)
+            ext = os.path.splitext(file_str)[1].lower()
+
+            pipeline = _build_pipeline(
+                file_str,
+                api_key=api_key,
+                use_playwright_fallback=False,
+                firewall_mode=firewall_mode,
+                enable_ocr=enable_ocr,
+                progress_callback=None,
+            )
+            # Check raw extracted text BEFORE formatter adds '# <filename>' headings.
+            if ext == ".pdf" and not enable_ocr:
+                raw_check = pipeline.extractor.extract(file_str)
+                if not (raw_check.text or "").strip():
+                    _record_skip(rel_posix, "NO_TEXT_LAYER")
+                    continue
+            result = pipeline.process(file_str)
+            full_text = result.text or ""
+            if not full_text.strip():
+                if ext == ".pdf" and not enable_ocr:
+                    _record_skip(rel_posix, "NO_TEXT_LAYER")
+                else:
+                    _record_skip(rel_posix, "EMPTY_CONTENT")
+                continue
+
+            fw_rep = result.firewall or FirewallReport(mode=firewall_mode)
+            fw_reports.append(fw_rep)
+
+            if chroma is None:
+                chroma = get_chroma()
+
+            title = result.doc_info.title or os.path.basename(file_str)
+            doc_id = compute_document_id(full_text, file_str)
+            physical_path = _save_physical_kb_file(kb_dir, doc_id, file_str, full_text)
+            meta = {
+                "document_id": doc_id,
+                "title": title,
+                "source_url": None,
+                "file_path": file_str,
+                "relative_path": rel_posix,
+                "physical_file": physical_path,
+                **_firewall_metadata_fields(fw_rep),
+            }
+            _, added_chunks = chroma.ingest_document_with_count(
+                document_id=doc_id,
+                text=full_text,
+                metadata=meta,
+                api_key=api_key,
+                prefer_local=prefer_local,
+            )
+            doc_cache.invalidate_kb(doc_id)
+            files_ingested += 1
+            chunks_indexed += int(added_chunks)
+        except PromptInjectionBlockedError as blocked:
+            _record_fail(rel_posix, f"PROMPT_INJECTION_BLOCKED: {blocked}")
+        except Exception as exc:
+            _record_fail(rel_posix, str(exc))
+
+        if progress_callback is not None:
+            progress_callback(
+                float(processed_count),
+                float(max_files) if cap_hit else None,
+                f"Processed {processed_count} file(s): {rel_posix}",
+            )
+
+    if walker_unknowns:
+        residual_unknowns.extend(walker_unknowns[:20])
+    if failed_total > _MAX_FAILED_FILES_REPORTED:
+        residual_unknowns.append(
+            f"failed_files truncated to {_MAX_FAILED_FILES_REPORTED}/{failed_total} entries."
+        )
+    if skipped_total > _MAX_SKIPPED_FILES_REPORTED:
+        residual_unknowns.append(
+            f"skipped_files truncated to {_MAX_SKIPPED_FILES_REPORTED}/{skipped_total} entries."
+        )
+
+    agg_fw = _aggregate_firewall_reports(fw_reports, default_mode=firewall_mode)
+    meta_obj = build_provenance_meta(agg_fw, source=str(resolved_dir))
+    meta_obj["provenance"]["tool"] = "goldpan_kb_ingest_dir"
+    completeness = (
+        "partial"
+        if (
+            residual_unknowns
+            or failed_total > 0
+            or walker_skipped > 0
+            or cap_hit
+            or any(s["reason"] == "NO_TEXT_LAYER" for s in skipped_files)
+        )
+        else "complete"
+    )
+    payload = {
+        "path": str(resolved_dir),
+        "files_ingested": files_ingested,
+        "chunks_indexed": chunks_indexed,
+        "skipped_files": skipped_files,
+        "failed_files": failed_files,
+        "firewall": agg_fw.model_dump(),
+        "coverage": {
+            "completeness": completeness,
+            "files_ingested": files_ingested,
+            "files_skipped": skipped_total,
+            "files_failed": failed_total,
+            "walker_skipped": walker_skipped,
+            "chunks_indexed": chunks_indexed,
+        },
+        "residual_unknowns": residual_unknowns,
+        "_meta": meta_obj,
+    }
+    return build_tool_result(payload, meta=meta_obj)

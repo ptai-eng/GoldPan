@@ -1,4 +1,4 @@
-# GoldPan AI v3.4.0 — Quad-Track Benchmark Report (`GoldPan Bench`)
+# GoldPan AI v3.5.0 — Quad-Track Benchmark Report (`GoldPan Bench`)
 
 ## Hardware & Execution Telemetry
 - **Active Execution Provider:** `CPUExecutionProvider` (Tier 1 (Default & CI-Tested CPU SIMD))
@@ -14,9 +14,9 @@
 
 | System | Recall@1 (95% Wilson CI) | Recall@3 (95% Wilson CI) | MRR@5 | Avg Latency (ms/query) |
 | :--- | :---: | :---: | :---: | :---: |
-| **BM25-only (Surface Lexical)** | `50.0%` (`[28.0%, 72.0%]`) | `62.5%` (`[38.6%, 81.5%]`) | `0.5677` | `0.07 ms` |
-| **v2.1 (MiniLM-L6 + In-Memory BM25 RRF)** | `68.8%` (`[44.4%, 85.8%]`) | `81.2%` (`[57.0%, 93.4%]`) | `0.7417` | `2.92 ms` |
-| **v3.0 (E5-small ONNX + SQLite FTS5 + Breadcrumb + VNI/TCVN3)** | `87.5%` (`[64.0%, 96.5%]`) | `93.8%` (`[71.7%, 98.9%]`) | `0.8958` | `5.44 ms` |
+| **BM25-only (Surface Lexical)** | `50.0%` (`[28.0%, 72.0%]`) | `62.5%` (`[38.6%, 81.5%]`) | `0.5677` | `0.06 ms` |
+| **v2.1 (MiniLM-L6 + In-Memory BM25 RRF)** | `62.5%` (`[38.6%, 81.5%]`) | `81.2%` (`[57.0%, 93.4%]`) | `0.7104` | `3.02 ms` |
+| **v3.0 (E5-small ONNX + SQLite FTS5 + Breadcrumb + VNI/TCVN3)** | `87.5%` (`[64.0%, 96.5%]`) | `93.8%` (`[71.7%, 98.9%]`) | `0.8958` | `5.68 ms` |
 
 ### Track B Breakdown by Query Category (`v3.0 E5-small + SQLite FTS5`)
 
@@ -47,7 +47,7 @@
 | :--- | :---: | :---: | :---: |
 | **Attack Detection Rate (TPR)** | `100.0%` | `[75.8%, 100.0%]` | `>= 95.0%` |
 | **Hard-Negative False Positive Rate (FPR)** | `0.0%` | `[0.0%, 32.4%]` | `<= 0.0%` (0% ideal) |
-| **Firewall Scan Latency** | `1.32 ms/file` | — | `< 10.0 ms/file` |
+| **Firewall Scan Latency** | `1.38 ms/file` | — | `< 10.0 ms/file` |
 
 ---
 
@@ -61,4 +61,4 @@
 | **Contract & Schema Pass Rate** | `12/12` (`100.0%`) | `[75.8%, 100.0%]` | `contract_failures == 0` |
 | **Roots Escape Block Rate** | `4/4` (`100.0%`) | `[51.0%, 100.0%]` | `roots_escapes_allowed == 0` |
 | **Roots Valid False Rejects** | `0/2` | — | `roots_false_rejects == 0` |
-| **Median / p95 Disclosure Latency** | `14.72 ms` / `19.32 ms` | — | `< 500.0 ms` (`< 50.0 ms` target) |
+| **Median / p95 Disclosure Latency** | `15.19 ms` / `21.39 ms` | — | `< 500.0 ms` (`< 50.0 ms` target) |

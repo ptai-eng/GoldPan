@@ -28,7 +28,6 @@ from ..kb.chunker import (
     _RE_PHAN,
     extract_legal_metadata,
 )
-from ..ocr.pdf_scanner import is_scanned_pdf, render_pdf_page_to_image
 from .helpers import (
     ProgressCallback,
     _aggregate_firewall_reports,
@@ -118,10 +117,14 @@ class CachedDocument:
     completeness: str = "complete"
     residual_unknowns: list[str] = field(default_factory=list)
     cache_status: str = "miss"
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, repr=False, compare=False
+    )
 
     def approx_bytes(self) -> int:
-        ocr_bytes = sum(len(v.encode("utf-8")) for v in self.ocr_pages.values())
-        return len(self.text.encode("utf-8")) + ocr_bytes
+        with self._lock:
+            ocr_bytes = sum(len(v.encode("utf-8")) for v in self.ocr_pages.values())
+            return len(self.text.encode("utf-8")) + ocr_bytes
 
 
 class DocumentHandleCache:
@@ -639,6 +642,8 @@ def load_document(
         raw_pages, stealth_rep, pdf_total = firewall.inspect_pdf_stealth_pages(
             resolved_str
         )
+        from ..ocr.pdf_scanner import is_scanned_pdf
+
         scanned_flag, _, scanned_total = is_scanned_pdf(resolved_str)
         total_pages = max(pdf_total, scanned_total, len(raw_pages))
 
@@ -1019,42 +1024,49 @@ def handle_read_slice(
         breadcrumb = f"{doc.title} > Pages {norm_range}"
 
         if doc.is_scanned_pdf and doc.enable_ocr and doc.resolved_path:
+            from ..ocr.pdf_scanner import render_pdf_page_to_image
+
             ocr_engine = get_ocr_engine(firewall_mode)
             check_cancelled = getattr(progress_callback, "check_cancelled", None)
             range_parts: list[str] = []
-            lazy_total = sum(1 for p in req_pages if p not in doc.ocr_pages)
             lazy_done = 0
-            for p_num in req_pages:
-                if p_num not in doc.ocr_pages:
-                    if callable(check_cancelled):
-                        check_cancelled()
-                    img = render_pdf_page_to_image(doc.resolved_path, page_index=p_num - 1)
-                    p_res = ocr_engine.extract_from_image(img, page_index=p_num - 1)
-                    doc.ocr_pages[p_num] = p_res.text
-                    doc.ocr_page_reports[p_num] = p_res.firewall_report
-                    lazy_done += 1
-                    if progress_callback is not None and lazy_total > 0:
-                        progress_callback(
-                            float(lazy_done),
-                            float(lazy_total),
-                            f"Lazy OCR page {p_num} ({lazy_done}/{lazy_total})",
+            # Global Lock DAG: CachedDocument._lock -> _ocr_lock / DocumentHandleCache._lock
+            with doc._lock:
+                lazy_total = sum(1 for p in req_pages if p not in doc.ocr_pages)
+                for p_num in req_pages:
+                    if p_num not in doc.ocr_pages:
+                        if callable(check_cancelled):
+                            check_cancelled()
+                        img = render_pdf_page_to_image(
+                            doc.resolved_path, page_index=p_num - 1
                         )
-                    if not cache.refresh_size(doc):
-                        # Remove just-added page from cache entry if exceeding max_bytes
-                        doc.ocr_pages.pop(p_num, None)
-                        doc.ocr_page_reports.pop(p_num, None)
-                        range_parts.append(
-                            f"## Trang {p_num} *(Scan OCR)*\n\n{p_res.text}" if p_res.text else ""
-                        )
-                        extra_fw_reports.append(p_res.firewall_report)
-                        continue
-                rep = doc.ocr_page_reports.get(p_num)
-                if rep is not None:
-                    extra_fw_reports.append(rep)
-                txt_p = doc.ocr_pages[p_num]
-                range_parts.append(
-                    f"## Trang {p_num} *(Scan OCR)*\n\n{txt_p}" if txt_p else ""
-                )
+                        p_res = ocr_engine.extract_from_image(img, page_index=p_num - 1)
+                        doc.ocr_pages[p_num] = p_res.text
+                        doc.ocr_page_reports[p_num] = p_res.firewall_report
+                        lazy_done += 1
+                        if progress_callback is not None and lazy_total > 0:
+                            progress_callback(
+                                float(lazy_done),
+                                float(lazy_total),
+                                f"Lazy OCR page {p_num} ({lazy_done}/{lazy_total})",
+                            )
+                        if not cache.refresh_size(doc):
+                            doc.ocr_pages.pop(p_num, None)
+                            doc.ocr_page_reports.pop(p_num, None)
+                            range_parts.append(
+                                f"## Trang {p_num} *(Scan OCR)*\n\n{p_res.text}"
+                                if p_res.text
+                                else ""
+                            )
+                            extra_fw_reports.append(p_res.firewall_report)
+                            continue
+                    rep = doc.ocr_page_reports.get(p_num)
+                    if rep is not None:
+                        extra_fw_reports.append(rep)
+                    txt_p = doc.ocr_pages[p_num]
+                    range_parts.append(
+                        f"## Trang {p_num} *(Scan OCR)*\n\n{txt_p}" if txt_p else ""
+                    )
             window_text = "\n\n".join(range_parts)
         else:
             span_by_page = {ps.page_number: ps for ps in doc.page_spans}

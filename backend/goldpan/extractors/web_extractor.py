@@ -8,8 +8,12 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
-import trafilatura
 from bs4 import BeautifulSoup
+
+try:
+    import trafilatura
+except ImportError:
+    trafilatura = None  # type: ignore[assignment]
 
 from goldpan import __version__
 from goldpan.core.schemas import DocumentInfo, RawContent
@@ -283,13 +287,16 @@ class HybridWebExtractor:
                     tag[attr] = base_origin + val
         cleaned_html = str(soup)
 
-        # Step 2: Extract main content via Trafilatura
-        extracted_text = trafilatura.extract(
-            cleaned_html,
-            include_links=True,
-            include_images=True,
-            include_tables=True,
-        )
+        # Step 2: Extract main content via Trafilatura (falls back to BeautifulSoup if [web] extra not installed)
+        if trafilatura is not None:
+            extracted_text = trafilatura.extract(
+                cleaned_html,
+                include_links=True,
+                include_images=True,
+                include_tables=True,
+            )
+        else:
+            extracted_text = None
 
         if not extracted_text:
             extracted_text = (

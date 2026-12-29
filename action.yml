@@ -1,0 +1,76 @@
+name: GoldPan Context Firewall Scan
+description: Scan repositories for indirect prompt injection, stealth Unicode, and exfiltration beacons, emitting SARIF 2.1.0.
+branding:
+  icon: shield
+  color: yellow
+
+inputs:
+  path:
+    description: Repository or directory path to scan
+    required: false
+    default: "."
+  profile:
+    description: Firewall scan profile ('code' or 'text')
+    required: false
+    default: "code"
+  fail-on-risk:
+    description: Exit non-zero if any finding reaches this risk score (0.0-1.0)
+    required: false
+    default: "0.70"
+  output:
+    description: Output path for the generated SARIF 2.1.0 file
+    required: false
+    default: "goldpan-results.sarif"
+  upload-sarif:
+    description: Upload SARIF report to GitHub Code Scanning
+    required: false
+    default: "true"
+  package:
+    description: Python distribution specifier installed via uvx (override with local path for CI smoke tests)
+    required: false
+    default: "goldpan"
+
+outputs:
+  sarif-file:
+    description: Path to generated SARIF report
+    value: ${{ steps.scan.outputs.sarif_file }}
+  exit-code:
+    description: Exit code returned by goldpan scan
+    value: ${{ steps.scan.outputs.exit_code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup uv
+      uses: astral-sh/setup-uv@v5
+    - name: Run GoldPan scan
+      id: scan
+      shell: bash
+      env:
+        GOLDPAN_PKG: ${{ inputs.package }}
+        GOLDPAN_PATH: ${{ inputs.path }}
+        GOLDPAN_PROFILE: ${{ inputs.profile }}
+        GOLDPAN_FAIL_ON_RISK: ${{ inputs.fail-on-risk }}
+        GOLDPAN_OUTPUT: ${{ inputs.output }}
+      run: |
+        set +e
+        uvx --from "${GOLDPAN_PKG}" goldpan scan "${GOLDPAN_PATH}" \
+          --profile "${GOLDPAN_PROFILE}" \
+          --format sarif \
+          --fail-on-risk "${GOLDPAN_FAIL_ON_RISK}" \
+          --output "${GOLDPAN_OUTPUT}"
+        rc=$?
+        echo "sarif_file=${GOLDPAN_OUTPUT}" >> "${GITHUB_OUTPUT}"
+        echo "exit_code=${rc}" >> "${GITHUB_OUTPUT}"
+        exit 0
+    - name: Upload SARIF report
+      if: ${{ inputs.upload-sarif == 'true' && hashFiles(inputs.output) != '' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.output }}
+    - name: Enforce GoldPan risk threshold
+      shell: bash
+      env:
+        SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+      run: |
+        exit "${SCAN_EXIT_CODE}"

@@ -1,7 +1,5 @@
 import os
 
-from PIL import ExifTags, Image
-
 
 class HybridVisionCaptioner:
     """Dual-mode image inspector: Local EXIF/geometry extraction with optional Gemini Vision captioning."""
@@ -37,7 +35,11 @@ class HybridVisionCaptioner:
             except Exception:
                 pass
 
-        # Local offline metadata & EXIF inspection via Pillow
+        # Local offline metadata & EXIF inspection via Pillow (optional [ocr] extra)
+        try:
+            from PIL import ExifTags, Image
+        except ImportError:
+            return f"[Image: {os.path.basename(image_path)} (Install goldpan[ocr] for local image metadata/OCR)]"
         try:
             with Image.open(image_path) as img:
                 width, height = img.size

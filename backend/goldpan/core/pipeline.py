@@ -40,7 +40,7 @@ class GoldPanPipeline:
         except PromptInjectionBlockedError:
             raise
         except Exception as e:
-            raise ExtractionError(f"Failed to extract from {source}: {e!s}")
+            raise ExtractionError(f"Failed to extract from {source}: {e!s}") from e
 
         # Step 2: Filters
         for i, filter_layer in enumerate(self.filters):
@@ -51,7 +51,7 @@ class GoldPanPipeline:
             except Exception as e:
                 raise FilterError(
                     f"Failed at filter layer {i} ({filter_layer.__class__.__name__}): {e!s}"
-                )
+                ) from e
 
         # Step 3: Format
         if not self.formatter:
@@ -62,4 +62,4 @@ class GoldPanPipeline:
         except PromptInjectionBlockedError:
             raise
         except Exception as e:
-            raise FormattingError(f"Failed to format output: {e!s}")
+            raise FormattingError(f"Failed to format output: {e!s}") from e

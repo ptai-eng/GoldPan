@@ -218,7 +218,7 @@ def test_mcp_scan_repo_tool():
         server = GoldPanMCPServer(persist_directory=str(root / "chroma"))
         tools = server.get_tools()
         assert any(t["name"] == "goldpan_scan_repo" for t in tools)
-        assert len(tools) == 11
+        assert len(tools) == 14
 
         # Call tool in summary mode
         res_sum = server.call_tool(

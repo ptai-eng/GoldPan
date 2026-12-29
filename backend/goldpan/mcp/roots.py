@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import re
+import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -160,6 +161,8 @@ class WorkspaceRootsGuard:
         roots_fetcher: Callable[[], list[dict[str, Any]]] | None = None,
         timeout_s: float | None = None,
         logger_fn: Callable[[str, Any], None] | None = None,
+        *,
+        transport_supports_roots: bool = True,
     ) -> None:
         if allowed_roots is None:
             env_list = parse_allowed_roots_env(os.environ.get("GOLDPAN_ALLOWED_ROOTS"))
@@ -205,52 +208,115 @@ class WorkspaceRootsGuard:
 
         self.roots_fetcher = roots_fetcher
         self._logger_fn = logger_fn
+        self.transport_supports_roots = bool(transport_supports_roots)
+        self._lock = threading.RLock()
         self.client_supports_roots = False
         self.client_roots_stale = False
         self.client_roots: list[str] | None = None
         self._client_fetch_error: str | None = None
+        self._transport_roots_advisory: str | None = None
+
+    def clone_for_request(
+        self, *, transport_supports_roots: bool | None = None
+    ) -> "WorkspaceRootsGuard":
+        """Create an isolated per-request / per-task snapshot sharing policy config."""
+        use_transport_roots = (
+            self.transport_supports_roots
+            if transport_supports_roots is None
+            else bool(transport_supports_roots)
+        )
+        cloned = WorkspaceRootsGuard(
+            allowed_roots=list(self.env_roots) if self.env_roots is not None else [],
+            roots_mode=self.mode,
+            roots_fetcher=self.roots_fetcher if use_transport_roots else None,
+            timeout_s=self.timeout_s,
+            logger_fn=self._logger_fn,
+            transport_supports_roots=use_transport_roots,
+        )
+        if not self.env_roots:
+            cloned.env_roots = None
+        if use_transport_roots:
+            with self._lock:
+                cloned.client_supports_roots = self.client_supports_roots
+                cloned.client_roots_stale = self.client_roots_stale
+                cloned.client_roots = (
+                    list(self.client_roots) if self.client_roots is not None else None
+                )
+                cloned._client_fetch_error = self._client_fetch_error
+                cloned._transport_roots_advisory = self._transport_roots_advisory
+        return cloned
 
     @property
     def is_enforced(self) -> bool:
         if self.mode != "enforce":
             return False
-        return self.env_roots is not None or self.client_supports_roots
+        return (
+            self.env_roots is not None
+            or self.client_supports_roots
+            or not self.transport_supports_roots
+        )
 
     def set_roots_fetcher(
         self, fetcher: Callable[[], list[dict[str, Any]]] | None
     ) -> None:
-        self.roots_fetcher = fetcher
+        with self._lock:
+            self.roots_fetcher = fetcher
 
     def set_logger_fn(self, logger_fn: Callable[[str, Any], None] | None) -> None:
-        self._logger_fn = logger_fn
+        with self._lock:
+            self._logger_fn = logger_fn
 
     def _emit_warning(self, message: str) -> None:
-        if self._logger_fn is not None:
+        with self._lock:
+            fn = self._logger_fn
+        if fn is not None:
             with contextlib.suppress(Exception):
-                self._logger_fn("warning", message)
+                fn("warning", message)
 
     def on_client_capabilities(self, capabilities: Any) -> None:
         caps = capabilities if isinstance(capabilities, dict) else {}
         roots_cap = caps.get("roots")
-        self.client_supports_roots = roots_cap is not None and isinstance(
-            roots_cap, (dict, bool)
-        ) and bool(roots_cap is not False)
-        if self.client_supports_roots:
-            self.client_roots_stale = True
-            self.client_roots = None
-            self._client_fetch_error = None
+        advertised = (
+            roots_cap is not None
+            and isinstance(roots_cap, (dict, bool))
+            and bool(roots_cap is not False)
+        )
+        with self._lock:
+            if not self.transport_supports_roots:
+                self.client_supports_roots = False
+                self.client_roots_stale = False
+                self.client_roots = None
+                self._client_fetch_error = None
+                if advertised:
+                    self._transport_roots_advisory = (
+                        "Client advertised capabilities.roots over a stateless transport "
+                        "that does not support server-initiated roots/list; "
+                        "enforcing GOLDPAN_ALLOWED_ROOTS only."
+                    )
+                else:
+                    self._transport_roots_advisory = None
+                return
+            self.client_supports_roots = advertised
+            if self.client_supports_roots:
+                self.client_roots_stale = True
+                self.client_roots = None
+                self._client_fetch_error = None
 
     def mark_stale(self) -> None:
-        if self.client_supports_roots:
-            self.client_roots_stale = True
+        with self._lock:
+            if self.client_supports_roots:
+                self.client_roots_stale = True
 
     def _refresh_client_roots(self) -> list[str]:
         warnings: list[str] = []
-        self.client_roots_stale = False
-        if self.roots_fetcher is None:
+        with self._lock:
+            self.client_roots_stale = False
+            fetcher = self.roots_fetcher
+        if fetcher is None:
             err = "Client advertised capabilities.roots, but no roots_fetcher transport is attached."
-            self._client_fetch_error = err
-            self.client_roots = None
+            with self._lock:
+                self._client_fetch_error = err
+                self.client_roots = None
             if self.mode == "enforce":
                 raise RootsAccessDeniedError(err)
             self._emit_warning(err)
@@ -258,7 +324,7 @@ class WorkspaceRootsGuard:
             return warnings
 
         try:
-            raw_roots = self.roots_fetcher()
+            raw_roots = fetcher()
             if not isinstance(raw_roots, list):
                 raise ValueError("roots/list response did not provide a list of roots.")
             parsed_roots: list[str] = []
@@ -270,14 +336,16 @@ class WorkspaceRootsGuard:
                     continue
                 p = parse_file_uri(uri)
                 parsed_roots.append(_normalize_real_path(os.fspath(p)))
-            self.client_roots = parsed_roots
-            self._client_fetch_error = None
+            with self._lock:
+                self.client_roots = parsed_roots
+                self._client_fetch_error = None
         except RootsAccessDeniedError:
             raise
         except Exception as exc:
             err = f"Failed to fetch client workspace roots via roots/list: {exc}"
-            self._client_fetch_error = err
-            self.client_roots = None
+            with self._lock:
+                self._client_fetch_error = err
+                self.client_roots = None
             if self.mode == "enforce":
                 raise RootsAccessDeniedError(err) from exc
             self._emit_warning(err)
@@ -300,18 +368,33 @@ class WorkspaceRootsGuard:
             _validate_windows_ads(raw_str)
 
         advisory_warnings: list[str] = []
-        if self.client_supports_roots and self.client_roots_stale:
-            advisory_warnings.extend(self._refresh_client_roots())
-        elif (
-            self.client_supports_roots
-            and self.client_roots is None
-            and self._client_fetch_error is not None
-        ):
-            if self.mode == "enforce":
-                raise RootsAccessDeniedError(self._client_fetch_error)
-            advisory_warnings.append(
-                f"Workspace roots advisory: {self._client_fetch_error}"
+        if not self.transport_supports_roots:
+            with self._lock:
+                if self._transport_roots_advisory:
+                    advisory_warnings.append(self._transport_roots_advisory)
+            if self.mode == "enforce" and self.env_roots is None:
+                raise RootsAccessDeniedError(
+                    "Access denied: GOLDPAN_ROOTS_MODE=enforce on stateless HTTP requires GOLDPAN_ALLOWED_ROOTS."
+                )
+
+        with self._lock:
+            supports_roots = self.client_supports_roots
+            is_stale = self.client_roots_stale
+            cached_roots = (
+                list(self.client_roots) if self.client_roots is not None else None
             )
+            fetch_err = self._client_fetch_error
+
+        if supports_roots and is_stale:
+            advisory_warnings.extend(self._refresh_client_roots())
+            with self._lock:
+                cached_roots = (
+                    list(self.client_roots) if self.client_roots is not None else None
+                )
+        elif supports_roots and cached_roots is None and fetch_err is not None:
+            if self.mode == "enforce":
+                raise RootsAccessDeniedError(fetch_err)
+            advisory_warnings.append(f"Workspace roots advisory: {fetch_err}")
 
         resolved_str = _normalize_real_path(raw_str)
         cand_norm = os.path.normcase(resolved_str)
@@ -319,16 +402,14 @@ class WorkspaceRootsGuard:
         if self.env_roots is not None:
             env_norm = [os.path.normcase(r) for r in self.env_roots]
             if not _is_within_roots(cand_norm, env_norm):
-                msg = (
-                    f"Access denied: path '{resolved_str}' is outside GOLDPAN_ALLOWED_ROOTS."
-                )
+                msg = f"Access denied: path '{resolved_str}' is outside GOLDPAN_ALLOWED_ROOTS."
                 if self.mode == "enforce":
                     raise RootsAccessDeniedError(msg)
                 self._emit_warning(msg)
                 advisory_warnings.append(f"Workspace roots advisory: {msg}")
 
-        if self.client_supports_roots and self.client_roots is not None:
-            client_norm = [os.path.normcase(r) for r in self.client_roots]
+        if supports_roots and cached_roots is not None:
+            client_norm = [os.path.normcase(r) for r in cached_roots]
             if not _is_within_roots(cand_norm, client_norm):
                 msg = (
                     f"Access denied: path '{resolved_str}' is outside client workspace roots."

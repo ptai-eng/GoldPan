@@ -1,13 +1,17 @@
 """Vietnamese and Multilingual Offline OCR Engine with multi-backend fallback and firewall integration."""
 
+from __future__ import annotations
+
 import shutil
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image
+if TYPE_CHECKING:
+    from PIL import Image
 
 from ..core.schemas import FirewallReport
 from ..filters.vn_encoding import normalize_vietnamese_text
@@ -72,6 +76,7 @@ class VietnameseOfflineOCR:
 
         self._active_backend = self._detect_best_backend()
         self._rapidocr_engine: Any = None
+        self._ocr_lock = threading.Lock()
         self._init_backend()
 
     def _is_pytesseract_available(self) -> bool:
@@ -132,10 +137,11 @@ class VietnameseOfflineOCR:
         confidence = 0.85
         backend_used = self._active_backend
 
-        # Backend 1: RapidOCR
+        # Backend 1: RapidOCR (leaf lock strictly around RapidOCR session call)
         if self._active_backend == "rapidocr" and self._rapidocr_engine is not None:
             try:
-                result, _ = self._rapidocr_engine(preprocessed)
+                with self._ocr_lock:
+                    result, _ = self._rapidocr_engine(preprocessed)
                 if result:
                     lines: list[str] = []
                     scores: list[float] = []
@@ -202,7 +208,19 @@ class VietnameseOfflineOCR:
             check_cancelled()
         scanned_flag, scanned_indices, total_pages = is_scanned_pdf(file_path)
 
-        page_images = render_all_pdf_pages(file_path, max_pages=max_pages, dpi=dpi)
+        if callable(check_cancelled):
+            page_images = render_all_pdf_pages(
+                file_path,
+                max_pages=max_pages,
+                dpi=dpi,
+                cancel_check=check_cancelled,
+            )
+        else:
+            page_images = render_all_pdf_pages(
+                file_path,
+                max_pages=max_pages,
+                dpi=dpi,
+            )
         if not page_images:
             return OCRResult(
                 text="",

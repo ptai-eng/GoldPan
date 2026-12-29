@@ -1,10 +1,12 @@
 """3-Tier Hardware-Aware ONNX Embedder (`intfloat/multilingual-e5-small`) and Diagnostics."""
 
 import hashlib
+import importlib.metadata
 import math
 import os
 import platform
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from ..core.paths import DIST_NAME
+from ..core.paths import resolve_default_chroma_dir as _resolve_default_chroma_dir
 from ..filters.vn_encoding import fold_vietnamese_diacritics, normalize_vietnamese_text
 
 try:
@@ -346,6 +350,7 @@ class MultilingualE5EmbeddingFunction:
         )
         self._ort_session: Any = None
         self._tokenizer: Any = None
+        self._onnx_lock = threading.Lock()
         self._try_load_cached_onnx_session()
 
     @staticmethod
@@ -451,18 +456,23 @@ class MultilingualE5EmbeddingFunction:
         return results
 
     def _encode_onnx_subbatch(self, batch: list[str]) -> list[list[float]]:
-        encodings = self._tokenizer.encode_batch(batch)
-        input_ids = np.array([e.ids for e in encodings], dtype=np.int64)
-        attention_mask = np.array([e.attention_mask for e in encodings], dtype=np.int64)
-        inputs: dict[str, Any] = {
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-        }
-        input_names = {inp.name for inp in self._ort_session.get_inputs()}
-        if "token_type_ids" in input_names:
-            inputs["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
+        with self._onnx_lock:
+            if self._ort_session is None or self._tokenizer is None:
+                raise RuntimeError("ONNX session is not loaded.")
+            encodings = self._tokenizer.encode_batch(batch)
+            input_ids = np.array([e.ids for e in encodings], dtype=np.int64)
+            attention_mask = np.array(
+                [e.attention_mask for e in encodings], dtype=np.int64
+            )
+            inputs: dict[str, Any] = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+            }
+            input_names = {inp.name for inp in self._ort_session.get_inputs()}
+            if "token_type_ids" in input_names:
+                inputs["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
 
-        outputs = self._ort_session.run(None, inputs)
+            outputs = self._ort_session.run(None, inputs)
         token_embeddings = outputs[0]  # (batch, seq_len, hidden_dim)
         mask_expanded = np.expand_dims(attention_mask, axis=-1).astype(np.float32)
         sum_embeddings = np.sum(token_embeddings * mask_expanded, axis=1)
@@ -491,7 +501,7 @@ class MultilingualE5EmbeddingFunction:
             vec = np.zeros(self.DIMENSION, dtype=np.float32)
 
             # 1. Cross-lingual & Vietnamese legal/technical concept alignment dimensions [0..127]
-            for cluster_idx, (cluster_name, phrases) in enumerate(
+            for cluster_idx, (_cluster_name, phrases) in enumerate(
                 _SEMANTIC_CONCEPT_CLUSTERS
             ):
                 hits = sum(1 for phrase in phrases if phrase in folded_text)
@@ -579,13 +589,41 @@ class LegacyMiniLMEmbeddingFunction:
 
 
 def resolve_default_chroma_dir(persist_dir: str | Path | None = None) -> Path:
-    if persist_dir:
-        return Path(persist_dir)
-    env_dir = os.environ.get("GOLDPAN_CHROMA_DIR")
-    if env_dir:
-        return Path(env_dir)
-    # backend/goldpan/kb/onnx_embedder.py -> parents[2] == backend/
-    return Path(__file__).resolve().parents[2] / "chroma_data"
+    return _resolve_default_chroma_dir(persist_dir)
+
+
+_ORT_DIST_NAMES = frozenset(
+    {
+        "onnxruntime",
+        "onnxruntime-directml",
+        "onnxruntime-gpu",
+        "onnxruntime-openvino",
+    }
+)
+
+
+def _detect_onnxruntime_package_conflicts() -> tuple[list[str], bool, str | None]:
+    """Detect co-installed ONNX Runtime wheels sharing the ``onnxruntime`` namespace."""
+    found: set[str] = set()
+    try:
+        for dist in importlib.metadata.distributions():
+            raw_name = dist.metadata.get("Name") if dist.metadata else None
+            if not raw_name:
+                continue
+            norm = str(raw_name).strip().lower().replace("_", "-")
+            if norm in _ORT_DIST_NAMES:
+                found.add(norm)
+    except Exception:
+        return [], False, None
+
+    ordered = sorted(found)
+    if len(ordered) > 1:
+        warning = (
+            f"Conflicting ONNX Runtime packages detected ({', '.join(ordered)}) sharing the 'onnxruntime' namespace. "
+            f'For Windows DirectML, run: pip uninstall -y onnxruntime && pip install "{DIST_NAME}[directml]"'
+        )
+        return ordered, True, warning
+    return ordered, False, None
 
 
 def collect_doctor_diagnostics(
@@ -601,6 +639,9 @@ def collect_doctor_diagnostics(
 
     resolved_dir = resolve_default_chroma_dir(persist_dir)
     fts_db = resolved_dir / "goldpan_fts.db"
+    ort_packages, ort_conflict, ort_conflict_warning = (
+        _detect_onnxruntime_package_conflicts()
+    )
 
     v2_count = 0
     v3_count = 0
@@ -625,6 +666,9 @@ def collect_doctor_diagnostics(
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "python_version": platform.python_version(),
         "onnxruntime_version": getattr(ort, "__version__", "not_installed"),
+        "installed_onnxruntime_packages": ort_packages,
+        "onnxruntime_package_conflict": ort_conflict,
+        "onnxruntime_conflict_warning": ort_conflict_warning,
         "available_providers": selection.available_providers,
         "selected_tier": selection.tier,
         "active_provider": selection.active_provider,
