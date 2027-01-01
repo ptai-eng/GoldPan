@@ -244,7 +244,7 @@ def test_parallel_posts_and_protocol_version_isolation(tmp_path: Path) -> None:
             assert all(r.status_code == 200 for r in responses)
             for i, r in enumerate(responses):
                 tools = r.json()["result"]["tools"]
-                assert len(tools) == 14
+                assert len(tools) == 15
                 ocr_tool = next(t for t in tools if t["name"] == "goldpan_ocr")
                 if i % 2 == 0:
                     assert ocr_tool.get("execution") == {"taskSupport": "optional"}

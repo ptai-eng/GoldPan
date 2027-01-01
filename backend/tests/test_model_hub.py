@@ -1,0 +1,446 @@
+"""Layer 6 tests for Model Hub SSRF/integrity hardening, paths, CLI models, and honest doctor diagnostics."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+import requests
+from goldpan.cli import app as cli_app
+from goldpan.core.paths import is_legacy_model_cache_env, resolve_default_models_dir
+from goldpan.kb import model_hub
+from goldpan.kb.chroma_manager import ChromaManager
+from goldpan.kb.onnx_embedder import (
+    MultilingualE5EmbeddingFunction,
+    collect_doctor_diagnostics,
+)
+from goldpan.mcp.tools import handle_models_status
+from typer.testing import CliRunner
+
+
+class _FakeResponse:
+    def __init__(
+        self,
+        status_code: int,
+        body: bytes = b"",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self._body = body
+        self.headers = headers or {}
+        self.closed = False
+
+    def iter_content(self, chunk_size: int = 1024):
+        for i in range(0, len(self._body), chunk_size):
+            yield self._body[i : i + chunk_size]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _public_addrinfo(*_args: Any, **_kwargs: Any):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("52.200.10.20", 443))]
+
+
+def _private_addrinfo(*_args: Any, **_kwargs: Any):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+
+
+class TestPathsAndLegacyEnv:
+    def test_models_dir_override_and_legacy_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("GOLDPAN_MODELS_DIR", raising=False)
+        monkeypatch.delenv("GOLDPAN_MODEL_CACHE", raising=False)
+        assert is_legacy_model_cache_env() is False
+
+        explicit = tmp_path / "custom_models"
+        assert resolve_default_models_dir(explicit) == explicit.resolve()
+
+        env_dir = tmp_path / "env_models"
+        monkeypatch.setenv("GOLDPAN_MODELS_DIR", str(env_dir))
+        assert resolve_default_models_dir() == env_dir.resolve()
+        assert is_legacy_model_cache_env() is False
+
+        monkeypatch.delenv("GOLDPAN_MODELS_DIR", raising=False)
+        legacy_dir = tmp_path / "legacy_cache"
+        monkeypatch.setenv("GOLDPAN_MODEL_CACHE", str(legacy_dir))
+        assert resolve_default_models_dir() == legacy_dir.resolve()
+        assert is_legacy_model_cache_env() is True
+
+
+class TestSSRFAndRedirectHardening:
+    @pytest.mark.parametrize(
+        ("host", "allowed"),
+        [
+            ("huggingface.co", True),
+            ("cdn-lfs.huggingface.co", True),
+            ("us.aws.cdn.hf.co", True),
+            ("evil.com", False),
+            ("huggingface.co.evil.com", False),
+            ("not-hf.co", False),
+            ("127.0.0.1", False),
+            (None, False),
+        ],
+    )
+    def test_allowlist_hosts(self, host: str | None, allowed: bool) -> None:
+        assert model_hub.is_allowed_hf_host(host) is allowed
+
+    def test_validate_url_fail_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with pytest.raises((ValueError, RuntimeError), match="HTTPS|https"):
+            model_hub._validate_download_url_fail_closed(
+                "http://huggingface.co/model.onnx"
+            )
+        with pytest.raises((ValueError, RuntimeError), match="allowlist"):
+            model_hub._validate_download_url_fail_closed("https://evil.example/a.onnx")
+
+        monkeypatch.setattr(socket, "getaddrinfo", _private_addrinfo)
+        with pytest.raises(
+            (ValueError, RuntimeError),
+            match="non-public|private|non-global|loopback|disallowed",
+        ):
+            model_hub._validate_download_url_fail_closed(
+                "https://huggingface.co/model.onnx"
+            )
+
+        def _dns_fail(*_args: Any, **_kwargs: Any):
+            raise socket.gaierror("DNS failed")
+
+        monkeypatch.setattr(socket, "getaddrinfo", _dns_fail)
+        with pytest.raises((ValueError, RuntimeError)):
+            model_hub._validate_download_url_fail_closed(
+                "https://huggingface.co/model.onnx"
+            )
+
+    def test_http_session_security_defaults(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("GOLDPAN_MODELS_TRUST_ENV", raising=False)
+        sess = model_hub._build_http_session()
+        assert sess.verify is True
+        assert sess.trust_env is False
+        assert sess.headers["Accept-Encoding"] == "identity"
+
+    def test_redirects_relative_and_max_hops(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(socket, "getaddrinfo", _public_addrinfo)
+        seen_urls: list[str] = []
+
+        class _FakeSess:
+            def get(self, url: str, **_kwargs: Any) -> _FakeResponse:
+                seen_urls.append(url)
+                if len(seen_urls) == 1:
+                    return _FakeResponse(302, headers={"Location": "/resolved/file.bin"})
+                return _FakeResponse(200, body=b"ok")
+
+        resp = model_hub._request_with_safe_redirects(
+            _FakeSess(),  # type: ignore[arg-type]
+            "https://huggingface.co/org/repo/resolve/main/file.bin",
+        )
+        assert resp.status_code == 200
+        assert seen_urls[1] == "https://huggingface.co/resolved/file.bin"
+
+        class _LoopSess:
+            def get(self, url: str, **_kwargs: Any) -> _FakeResponse:
+                return _FakeResponse(302, headers={"Location": "/loop"})
+
+        with pytest.raises(RuntimeError, match="max redirects"):
+            model_hub._request_with_safe_redirects(
+                _LoopSess(),  # type: ignore[arg-type]
+                "https://huggingface.co/start",
+            )
+
+
+class TestDownloadIntegrityAndOffline:
+    def _artifact(self, payload: bytes) -> model_hub.ArtifactSpec:
+        return model_hub.ArtifactSpec(
+            filename="model.onnx",
+            repo_id="intfloat/multilingual-e5-small",
+            commit="a" * 40,
+            repo_path="onnx/model.onnx",
+            sha256=hashlib.sha256(payload).hexdigest(),
+            expected_bytes=len(payload),
+        )
+
+    def test_resume_206_and_full_200_and_tamper(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(socket, "getaddrinfo", _public_addrinfo)
+        payload = b"0123456789ABCDEF" * 4
+        art = self._artifact(payload)
+        dest = tmp_path / "m" / "int8" / "model.onnx"
+        part = tmp_path / ".tmp" / f"{art.sha256[:16]}_{art.filename}.part"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(payload[:16])
+
+        # Case 1: 206 Partial Content resume
+        class _Sess206:
+            def get(self, _url: str, headers: dict[str, str] | None = None, **_kw: Any):
+                assert headers and headers.get("Range") == "bytes=16-"
+                return _FakeResponse(
+                    206,
+                    body=payload[16:],
+                    headers={"Content-Range": f"bytes 16-{len(payload) - 1}/{len(payload)}"},
+                )
+
+        monkeypatch.setattr(
+            model_hub,
+            "_request_with_safe_redirects",
+            lambda sess, url, headers=None, timeout=60.0: sess.get(
+                url, headers=headers
+            ),
+        )
+        res = model_hub._download_artifact(
+            _Sess206(),  # type: ignore[arg-type]
+            art,
+            dest,
+            tmp_path,
+        )
+        assert dest.read_bytes() == payload
+        assert res["sha256"] == art.sha256
+
+        # Case 2: 200 full restart ignores stale .part
+        dest.unlink()
+        part.write_bytes(b"corrupt")
+
+        class _Sess200:
+            def get(self, _url: str, **_kw: Any):
+                return _FakeResponse(
+                    200, body=payload, headers={"Content-Length": str(len(payload))}
+                )
+
+        model_hub._download_artifact(
+            _Sess200(),  # type: ignore[arg-type]
+            art,
+            dest,
+            tmp_path,
+        )
+        assert dest.read_bytes() == payload
+
+        # Case 3: SHA-256 tamper fails closed and unlinks .part / keeps dest absent
+        dest.unlink()
+
+        class _SessBad:
+            def get(self, _url: str, **_kw: Any):
+                return _FakeResponse(
+                    200,
+                    body=b"X" * len(payload),
+                    headers={"Content-Length": str(len(payload))},
+                )
+
+        with pytest.raises((ValueError, RuntimeError), match="SHA-256|mismatch|integrity"):
+            model_hub._download_artifact(
+                _SessBad(),  # type: ignore[arg-type]
+                art,
+                dest,
+                tmp_path,
+            )
+        assert not dest.exists()
+
+    def test_offline_mode_blocks_pull(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GOLDPAN_OFFLINE", "1")
+        assert model_hub.is_offline_mode() is True
+        with pytest.raises((RuntimeError, ValueError), match="[Oo]ffline"):
+            model_hub.pull_model(
+                model_hub.DEFAULT_EMBEDDER_MODEL_ID,
+                variant="int8",
+                models_dir=tmp_path,
+            )
+
+    def test_oversize_content_length_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        payload = b"hello world"
+        art = self._artifact(payload)
+        dest = tmp_path / "m" / "int8" / "model.onnx"
+        monkeypatch.setattr(
+            model_hub,
+            "_request_with_safe_redirects",
+            lambda *_a, **_kw: _FakeResponse(
+                200,
+                body=payload,
+                headers={"Content-Length": str(len(payload) + 1024)},
+            ),
+        )
+        with pytest.raises((ValueError, RuntimeError), match="size|bytes|mismatch|exceed"):
+            model_hub._download_artifact(
+                requests.Session(), art, dest, tmp_path
+            )
+        assert not dest.exists()
+
+
+class TestModelsStatusVerifyCLIAndDoctor:
+    def test_mcp_models_status_fast_zero_ort(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GOLDPAN_MODELS_DIR", str(tmp_path))
+        t0 = time.perf_counter()
+        res = handle_models_status({})
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        sc = res["structuredContent"]
+        assert res.get("isError") is not True
+        assert sc["session_loaded"] is False
+        assert "models" in sc and len(sc["models"]) >= 2
+        assert elapsed_ms < 500.0
+
+    def test_embedder_force_deterministic_and_doctor_mismatch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        empty_models = tmp_path / "empty_models"
+        monkeypatch.setenv("GOLDPAN_MODELS_DIR", str(empty_models))
+        ef = MultilingualE5EmbeddingFunction(
+            models_dir=empty_models,
+            force_deterministic=True,
+        )
+        assert ef.embedding_backend == "deterministic_fallback"
+        assert ef.backend_status_reason == "forced_deterministic_profile"
+        assert ef.loaded_variant is None
+        vecs = ef(["hello world"])
+        assert len(vecs) == 1 and len(vecs[0]) == 384
+
+        # Doctor single-source-of-truth + workspaces reporting
+        kb_dir = tmp_path / "chroma"
+        cm = ChromaManager(
+            persist_dir=str(kb_dir),
+            models_dir=empty_models,
+            force_deterministic=True,
+        )
+        cm.add_document(
+            text="Sample document indexed with deterministic fallback backend.",
+            source_name="det_doc",
+        )
+        diag = collect_doctor_diagnostics(persist_dir=str(kb_dir))
+        assert diag["embedding_backend"] == "deterministic_fallback"
+        assert "workspaces" in diag
+        assert "default" in diag["workspaces"]
+
+    def test_cli_models_list_and_verify_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GOLDPAN_MODELS_DIR", str(tmp_path / "models"))
+        runner = CliRunner()
+        r_list = runner.invoke(cli_app, ["models", "list", "--json"])
+        assert r_list.exit_code == 0, r_list.stdout
+        data = json.loads(r_list.stdout)
+        assert "models" in data
+
+        r_ver = runner.invoke(cli_app, ["models", "verify"])
+        assert r_ver.exit_code == 0
+
+    def test_verify_detects_one_byte_tamper_and_remove(
+        self, tmp_path: Path
+    ) -> None:
+        spec = model_hub.MODEL_CATALOG[model_hub.DEFAULT_EMBEDDER_MODEL_ID]
+        variant = "int8"
+        vspec = spec.variants[variant]
+        vdir = tmp_path / spec.model_id / variant
+        vdir.mkdir(parents=True, exist_ok=True)
+        manifest_files: dict[str, Any] = {}
+        for art in vspec.files_for_machine():
+            p = vdir / art.filename
+            p.write_bytes(b"A" * 16)
+            manifest_files[art.filename] = {
+                "expected_bytes": 16,
+                "sha256": hashlib.sha256(b"A" * 16).hexdigest(),
+            }
+        model_hub._save_manifest_atomic(
+            tmp_path,
+            {
+                "schema_version": model_hub.MANIFEST_SCHEMA_VERSION,
+                "models": {
+                    spec.model_id: {
+                        variant: {
+                            "status": "installed",
+                            "files": manifest_files,
+                        }
+                    }
+                },
+            },
+        )
+        # Tamper 1 byte -> verify must report integrity failure
+        first_art = vspec.files_for_machine()[0]
+        target = vdir / first_art.filename
+        raw = bytearray(target.read_bytes())
+        raw[0] ^= 0xFF
+        target.write_bytes(bytes(raw))
+        ver = model_hub.verify_models(models_dir=tmp_path, full=True)
+        assert ver["ok"] is False
+
+        rem = model_hub.remove_model(
+            spec.model_id, variant=variant, models_dir=tmp_path
+        )
+        assert rem["removed"]
+        assert not vdir.exists()
+
+    @pytest.mark.parametrize(
+        "bad_variant",
+        [
+            "..",
+            ".",
+            f"../{model_hub.DEFAULT_RERANKER_MODEL_ID}",
+            "../..",
+            "",
+            "unknown-variant",
+        ],
+    )
+    def test_remove_model_rejects_traversal_and_unknown_variants(
+        self, tmp_path: Path, bad_variant: str
+    ) -> None:
+        models_dir = tmp_path / "models"
+        target_model = model_hub.DEFAULT_EMBEDDER_MODEL_ID
+        other_model = model_hub.DEFAULT_RERANKER_MODEL_ID
+
+        target_file = models_dir / target_model / "int8" / "keep.bin"
+        other_file = models_dir / other_model / "int8" / "sentinel.bin"
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        other_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_bytes(b"keep-target")
+        other_file.write_bytes(b"keep-other")
+
+        model_hub._save_manifest_atomic(
+            models_dir,
+            {
+                "schema_version": model_hub.MANIFEST_SCHEMA_VERSION,
+                "models": {
+                    target_model: {"int8": {"status": "installed", "files": {}}},
+                    other_model: {"int8": {"status": "installed", "files": {}}},
+                },
+            },
+        )
+        manifest_path = models_dir / model_hub.MANIFEST_FILENAME
+        manifest_before = manifest_path.read_bytes()
+
+        with pytest.raises(ValueError, match="Unknown variant|Invalid variant"):
+            model_hub.remove_model(
+                target_model, variant=bad_variant, models_dir=models_dir
+            )
+
+        assert target_file.read_bytes() == b"keep-target"
+        assert other_file.read_bytes() == b"keep-other"
+        assert manifest_path.read_bytes() == manifest_before
+
+        cli = CliRunner().invoke(
+            cli_app,
+            [
+                "models",
+                "remove",
+                target_model,
+                "--variant",
+                bad_variant,
+                "--yes",
+                "--models-dir",
+                str(models_dir),
+            ],
+        )
+        assert cli.exit_code == 2
+        assert target_file.read_bytes() == b"keep-target"
+        assert other_file.read_bytes() == b"keep-other"
+        assert manifest_path.read_bytes() == manifest_before

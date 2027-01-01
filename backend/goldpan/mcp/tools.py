@@ -1,12 +1,17 @@
 """Migrated handlers for the 9 legacy GoldPan MCP tools with dual-emit & roots integration (Tier 2)."""
 
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import re
 import tempfile
+import unicodedata
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from ..core.exceptions import PromptInjectionBlockedError
@@ -15,6 +20,11 @@ from ..firewall.context_firewall import (
     AgentContextFirewall,
     build_provenance_meta,
     spotlight_untrusted_content,
+)
+from ..kb.workspaces import (
+    DEFAULT_WORKSPACE,
+    normalize_workspace,
+    resolve_workspace_kb_dir,
 )
 from .disclosure import DocumentHandleCache
 from .helpers import (
@@ -26,7 +36,10 @@ from .helpers import (
     _firewall_report_from_metadata,
     _is_url,
     _validate_firewall_mode,
+    call_chroma_ws,
+    is_real_chroma_manager,
 )
+from .protocol import RequestCancelledError
 from .roots import WorkspaceRootsGuard, is_path_within_dir
 from .schemas import build_tool_result
 
@@ -155,10 +168,12 @@ def handle_extract(
     if ingest_to_kb:
         from ..kb.ids import compute_document_id
 
+        workspace = normalize_workspace(arguments.get("workspace"))
+        ws_kb_dir = str(resolve_workspace_kb_dir(kb_dir, workspace))
         chroma = get_chroma()
         title = result.doc_info.title or os.path.basename(source)
         doc_id = compute_document_id(full_text, source)
-        physical_path = _save_physical_kb_file(kb_dir, doc_id, source, full_text)
+        physical_path = _save_physical_kb_file(ws_kb_dir, doc_id, source, full_text)
         meta = {
             "document_id": doc_id,
             "title": title,
@@ -167,15 +182,19 @@ def handle_extract(
             "physical_file": physical_path,
             **_firewall_metadata_fields(fw_report),
         }
-        emb_mode = chroma.ingest_document(
+        emb_mode = call_chroma_ws(
+            chroma,
+            "ingest_document",
             document_id=doc_id,
             text=full_text,
             metadata=meta,
             api_key=api_key,
+            workspace=workspace,
         )
-        doc_cache.invalidate_kb(doc_id)
+        doc_cache.invalidate_kb(doc_id, workspace=workspace)
         ingested_info = {
             "document_id": doc_id,
+            "workspace": workspace,
             "embedding_mode": emb_mode,
             "physical_file": physical_path,
         }
@@ -221,6 +240,7 @@ def handle_kb_ingest(
     source = str(arguments.get("source", title)).strip()
     prefer_local = bool(arguments.get("prefer_local", True))
     firewall_mode = _validate_firewall_mode(arguments.get("firewall_mode", "sanitize"))
+    workspace = normalize_workspace(arguments.get("workspace"))
     if not markdown:
         raise ValueError("'markdown' cannot be empty.")
 
@@ -229,8 +249,9 @@ def handle_kb_ingest(
     )
     from ..kb.ids import compute_document_id
 
+    ws_kb_dir = str(resolve_workspace_kb_dir(kb_dir, workspace))
     doc_id = compute_document_id(clean_markdown, source)
-    physical_path = _save_physical_kb_file(kb_dir, doc_id, source, clean_markdown)
+    physical_path = _save_physical_kb_file(ws_kb_dir, doc_id, source, clean_markdown)
     meta = {
         "document_id": doc_id,
         "title": title,
@@ -240,18 +261,22 @@ def handle_kb_ingest(
         **_firewall_metadata_fields(fw_report),
     }
     chroma = get_chroma()
-    emb_mode, chunks_count = chroma.ingest_document_with_count(
+    emb_mode, chunks_count = call_chroma_ws(
+        chroma,
+        "ingest_document_with_count",
         document_id=doc_id,
         text=clean_markdown,
         metadata=meta,
         api_key=api_key,
         prefer_local=prefer_local,
+        workspace=workspace,
     )
-    doc_cache.invalidate_kb(doc_id)
+    doc_cache.invalidate_kb(doc_id, workspace=workspace)
     meta_obj = build_provenance_meta(fw_report, source=source)
 
     payload = {
         "status": "success",
+        "workspace": workspace,
         "document_id": doc_id,
         "title": title,
         "embedding_mode": emb_mode,
@@ -260,6 +285,7 @@ def handle_kb_ingest(
         "firewall": fw_report.model_dump(),
         "coverage": {
             "completeness": "complete",
+            "workspace": workspace,
             "embedding_mode": emb_mode,
             "chunks_indexed": chunks_count,
         },
@@ -267,6 +293,37 @@ def handle_kb_ingest(
         "_meta": meta_obj,
     }
     return build_tool_result(payload, meta=meta_obj)
+
+
+def _get_collection_counts_safe(chroma: Any, workspace: str) -> dict[str, int]:
+    if is_real_chroma_manager(chroma) or hasattr(chroma, "get_collection_counts"):
+        return dict(
+            call_chroma_ws(chroma, "get_collection_counts", workspace=workspace)
+        )
+    if workspace != DEFAULT_WORKSPACE:
+        raise TypeError(
+            f"{type(chroma).__name__} does not implement get_collection_counts for workspace={workspace!r}."
+        )
+    return {
+        "local_chunks": chroma.local_collection.count()
+        if getattr(chroma, "local_collection", None) is not None
+        else 0,
+        "gemini_chunks": chroma.gemini_collection.count()
+        if getattr(chroma, "gemini_collection", None) is not None
+        else 0,
+        "fts5_chunks": chroma.fts_index.count()
+        if getattr(chroma, "fts_index", None) is not None
+        else 0,
+    }
+
+
+def _list_workspaces_safe(chroma: Any) -> list[str]:
+    if is_real_chroma_manager(chroma):
+        return list(chroma.list_workspaces())
+    fn = getattr(chroma, "list_workspaces", None)
+    if callable(fn):
+        return list(fn())
+    return [DEFAULT_WORKSPACE]
 
 
 def handle_kb_search(
@@ -281,6 +338,8 @@ def handle_kb_search(
     n_results = int(arguments.get("n_results", 4))
     detail = arguments.get("detail", "summary")
     spotlight = bool(arguments.get("spotlight", False))
+    workspace = normalize_workspace(arguments.get("workspace"))
+    rerank = bool(arguments.get("rerank", False))
 
     filters_raw: dict[str, str] = {}
     for key in ("document_id", "source", "loai_van_ban", "so_hieu"):
@@ -289,20 +348,68 @@ def handle_kb_search(
             filters_raw[key] = str(val).strip()
 
     chroma = get_chroma()
-    hits = chroma.search_with_citations(
-        query,
-        n_results=n_results,
-        api_key=api_key,
-        filters=filters_raw or None,
+    is_real = is_real_chroma_manager(chroma)
+    diagnostics: dict[str, Any] = {}
+    if is_real or hasattr(chroma, "search_with_diagnostics"):
+        hits, diagnostics = call_chroma_ws(
+            chroma,
+            "search_with_diagnostics",
+            query,
+            n_results=n_results,
+            api_key=api_key,
+            filters=filters_raw or None,
+            workspace=workspace,
+            rerank=rerank,
+            rerank_top_n=20,
+        )
+    else:
+        search_kwargs: dict[str, Any] = {
+            "n_results": n_results,
+            "api_key": api_key,
+            "filters": filters_raw or None,
+        }
+        hits = call_chroma_ws(
+            chroma, "search_with_citations", query, workspace=workspace, **search_kwargs
+        )
+
+    counts = diagnostics.get("collection_counts") or _get_collection_counts_safe(
+        chroma, workspace
     )
     residual_unknowns: list[str] = []
-    if not api_key and chroma.gemini_collection.count() > 0:
+    if not api_key and int(counts.get("gemini_chunks", 0)) > 0:
         residual_unknowns.append(
-            "Cloud collection 'goldpan_kb_gemini' contains vectors but was skipped because GEMINI_API_KEY is not set; searched local E5 ONNX + SQLite FTS5 only."
+            f"Cloud collection for workspace '{workspace}' contains Gemini vectors but was skipped because GEMINI_API_KEY is not set; searched local E5 ONNX + SQLite FTS5 only."
         )
-    mig = chroma.check_migration_status()
-    if mig.get("needs_migration"):
-        residual_unknowns.append(mig["warning"])
+    if workspace == DEFAULT_WORKSPACE and hasattr(chroma, "check_migration_status"):
+        mig = chroma.check_migration_status()
+        if mig.get("needs_migration"):
+            residual_unknowns.append(mig["warning"])
+
+    emb_backend = str(
+        diagnostics.get("embedding_backend")
+        or getattr(chroma, "local_embedding_backend", "deterministic_fallback")
+    )
+    if emb_backend == "deterministic_fallback" and is_real:
+        residual_unknowns.append(
+            "Local embedder is using deterministic_fallback instead of ONNX weights; run `goldpan models pull` for full semantic search."
+        )
+
+    mismatch = bool(diagnostics.get("index_backend_mismatch", False))
+    mismatch_warn = diagnostics.get("index_backend_mismatch_warning")
+    if is_real and "index_backend_mismatch" not in diagnostics:
+        mismatch, mismatch_warn = chroma.detect_index_backend_mismatch(
+            workspace=workspace, force_scan=False
+        )
+    if mismatch and mismatch_warn:
+        residual_unknowns.append(str(mismatch_warn))
+
+    reranker_applied = bool(diagnostics.get("reranker_applied", False))
+    reranker_backend = str(diagnostics.get("reranker_backend") or "not_installed")
+    if rerank and not reranker_applied:
+        rerank_warn = diagnostics.get("reranker_warning") or (
+            f"Reranker requested (rerank=True) but not applied (reranker_backend={reranker_backend}); returned Stage-1 RRF order."
+        )
+        residual_unknowns.append(str(rerank_warn))
 
     formatted_hits = []
     hit_fw_reports: list[FirewallReport] = []
@@ -335,6 +442,7 @@ def handle_kb_search(
                 "embedding_mode": h["embedding_mode"],
                 "distance": round(h["distance"], 4),
                 "rrf_score": h.get("rrf_score", 0.0),
+                "rerank_score": h.get("rerank_score"),
                 "truncated": truncated,
                 "firewall": hit_fw_rep.model_dump() if hit_fw_rep else None,
                 "text": text,
@@ -349,6 +457,7 @@ def handle_kb_search(
     agg_fw_report = _aggregate_firewall_reports(hit_fw_reports)
     meta_obj = build_provenance_meta(agg_fw_report, source="goldpan_kb")
     payload = {
+        "workspace": workspace,
         "query": query,
         "detail": detail,
         "results_count": len(formatted_hits),
@@ -356,9 +465,15 @@ def handle_kb_search(
         "filters": dict(filters_raw),
         "coverage": {
             "completeness": "partial" if residual_unknowns else "complete",
-            "local_collection_chunks": chroma.local_collection.count(),
-            "gemini_collection_chunks": chroma.gemini_collection.count(),
-            "sqlite_fts5_chunks": chroma.fts_index.count() if chroma.fts_index else 0,
+            "workspace": workspace,
+            "local_collection_chunks": int(counts.get("local_chunks", 0)),
+            "gemini_collection_chunks": int(counts.get("gemini_chunks", 0)),
+            "sqlite_fts5_chunks": int(counts.get("fts5_chunks", 0)),
+            "embedding_backend": emb_backend,
+            "embedding_provider": diagnostics.get("embedding_provider"),
+            "embedding_variant": diagnostics.get("embedding_variant"),
+            "reranker_applied": reranker_applied,
+            "reranker_backend": reranker_backend,
             "filters_applied": dict(filters_raw),
         },
         "residual_unknowns": residual_unknowns,
@@ -372,8 +487,11 @@ def handle_kb_list(
     *,
     get_chroma: Callable[[], Any],
 ) -> dict[str, Any]:
+    workspace = normalize_workspace(arguments.get("workspace"))
     chroma = get_chroma()
-    docs = chroma.get_all_documents()
+    docs = call_chroma_ws(chroma, "get_all_documents", workspace=workspace)
+    available_workspaces = _list_workspaces_safe(chroma)
+    counts = _get_collection_counts_safe(chroma, workspace)
     total_docs = len(docs)
 
     raw_limit = arguments.get("limit")
@@ -407,6 +525,8 @@ def handle_kb_list(
             )
 
     payload = {
+        "workspace": workspace,
+        "available_workspaces": available_workspaces,
         "total_documents": total_docs,
         "count": len(page_docs),
         "limit": eff_limit,
@@ -415,8 +535,9 @@ def handle_kb_list(
         "documents": page_docs,
         "coverage": {
             "completeness": "partial" if has_more else "complete",
-            "local_collection_chunks": chroma.local_collection.count(),
-            "gemini_collection_chunks": chroma.gemini_collection.count(),
+            "workspace": workspace,
+            "local_collection_chunks": int(counts.get("local_chunks", 0)),
+            "gemini_collection_chunks": int(counts.get("gemini_chunks", 0)),
         },
         "residual_unknowns": residual_unknowns,
     }
@@ -433,28 +554,31 @@ def handle_kb_delete(
     doc_id = str(arguments.get("document_id", "")).strip()
     if not doc_id:
         raise ValueError("'document_id' is required.")
+    workspace = normalize_workspace(arguments.get("workspace"))
+    ws_kb_dir = str(resolve_workspace_kb_dir(kb_dir, workspace))
 
     chroma = get_chroma()
     physical_file_deleted = False
     residual_unknowns: list[str] = []
 
-    for doc in chroma.get_all_documents():
+    for doc in call_chroma_ws(chroma, "get_all_documents", workspace=workspace):
         if doc.get("id") == doc_id and doc.get("physical_file"):
             p = doc["physical_file"]
-            if not is_path_within_dir(p, kb_dir):
+            if not is_path_within_dir(p, ws_kb_dir):
                 residual_unknowns.append(
-                    "Skipped deleting physical_file outside active kb_dir."
+                    f"Skipped deleting physical_file outside active kb_dir for workspace '{workspace}'."
                 )
             elif os.path.exists(p):
                 os.remove(p)
                 physical_file_deleted = True
             break
 
-    chroma.delete_document(doc_id)
-    doc_cache.invalidate_kb(doc_id)
+    call_chroma_ws(chroma, "delete_document", doc_id, workspace=workspace)
+    doc_cache.invalidate_kb(doc_id, workspace=workspace)
 
     payload = {
         "status": "success",
+        "workspace": workspace,
         "deleted_document_id": doc_id,
         "physical_file_deleted": physical_file_deleted,
         "residual_unknowns": residual_unknowns,
@@ -463,11 +587,20 @@ def handle_kb_delete(
 
 
 def handle_kb_audit(
+    arguments: dict[str, Any] | None = None,
     *,
     get_chroma: Callable[[], Any],
 ) -> dict[str, Any]:
+    args = arguments or {}
+    workspace = normalize_workspace(args.get("workspace"))
+    all_workspaces = bool(args.get("all_workspaces", False))
     chroma = get_chroma()
-    audit_res = chroma.audit_kb()
+    if is_real_chroma_manager(chroma):
+        audit_res = chroma.audit_kb(workspace=workspace, all_workspaces=all_workspaces)
+    else:
+        audit_res = call_chroma_ws(
+            chroma, "audit_kb", workspace=workspace, all_workspaces=all_workspaces
+        )
     findings = audit_res.get("findings") or []
     seen_signals: set[str] = set()
     audit_signals: list[str] = []
@@ -506,6 +639,149 @@ def handle_doctor(
 
     diag = collect_doctor_diagnostics(persist_dir=persist_directory)
     return build_tool_result(diag)
+
+
+def handle_models_status(
+    arguments: dict[str, Any],
+    *,
+    get_loaded_chroma: Callable[[], Any | None] = lambda: None,
+) -> dict[str, Any]:
+    """Read-only, offline-only, zero-ORT-session model hub status probe (<50 ms typical)."""
+    from ..kb import model_hub
+    from ..kb.onnx_embedder import (
+        _detect_onnxruntime_package_conflicts,
+        _probe_reranker_status,
+        _tokenizers_installed,
+        ort,
+        select_onnx_providers,
+    )
+
+    verify_checksums = bool(arguments.get("verify_checksums", False))
+    raw_model_id = arguments.get("model_id")
+    model_id: str | None = None
+    if raw_model_id is not None:
+        if not isinstance(raw_model_id, str) or not raw_model_id.strip():
+            raise ValueError("Invalid 'model_id': must be a non-empty string.")
+        model_id = raw_model_id.strip()
+
+    status = model_hub.list_models_status(
+        model_id=model_id,
+        verify_checksums=verify_checksums,
+    )
+    tok_installed = _tokenizers_installed()
+    _ort_pkgs, ort_conflict, ort_conflict_warn = _detect_onnxruntime_package_conflicts()
+    loaded_chroma = get_loaded_chroma()
+
+    # Probe active provider without creating any InferenceSession.
+    selection = select_onnx_providers()
+    active_provider = selection.active_provider
+    recommended_variant = model_hub.recommended_variant_for_provider(
+        model_hub.DEFAULT_EMBEDDER_MODEL_ID, active_provider
+    )
+    residual_unknowns: list[str] = []
+    if ort_conflict_warn:
+        residual_unknowns.append(ort_conflict_warn)
+    if status.get("legacy_model_cache_env"):
+        residual_unknowns.append(
+            "GOLDPAN_MODEL_CACHE is deprecated; migrate to GOLDPAN_MODELS_DIR."
+        )
+
+    session_loaded = False
+    if loaded_chroma is not None:
+        local_ef = getattr(loaded_chroma, "local_ef", None)
+        if local_ef is not None:
+            session_loaded = getattr(local_ef, "_ort_session", None) is not None
+        emb_backend = str(
+            getattr(
+                loaded_chroma,
+                "local_embedding_backend",
+                getattr(local_ef, "embedding_backend", "deterministic_fallback"),
+            )
+        )
+        rr = getattr(loaded_chroma, "reranker", None)
+        if rr is not None and getattr(rr, "_ort_session", None) is not None:
+            rr_backend = str(getattr(rr, "reranker_backend", "onnx_reranker"))
+            session_loaded = True
+        else:
+            from pathlib import Path
+
+            rr_backend, _rr_model, _rr_var = _probe_reranker_status(
+                active_provider, Path(status["models_dir"])
+            )
+    else:
+        from pathlib import Path
+
+        models_path = Path(status["models_dir"])
+        if ort is None:
+            emb_backend = "deterministic_fallback"
+            residual_unknowns.append(
+                "onnxruntime is not installed; install goldpan[kb] for real ONNX inference."
+            )
+        elif not tok_installed:
+            emb_backend = "deterministic_fallback"
+            residual_unknowns.append(
+                "tokenizers is not installed; install goldpan[kb] for real ONNX inference."
+            )
+        else:
+            preferred = model_hub.recommended_variants_for_provider(
+                model_hub.DEFAULT_EMBEDDER_MODEL_ID, active_provider
+            )
+            var, _files, reason = model_hub.resolve_verified_model_files(
+                model_hub.DEFAULT_EMBEDDER_MODEL_ID,
+                preferred,
+                models_dir=models_path,
+                verify_sha256=verify_checksums,
+            )
+            emb_backend = "onnx_model" if (var is not None and reason == "ok") else "deterministic_fallback"
+            if emb_backend != "onnx_model":
+                residual_unknowns.append(
+                    f"Embedder weights unavailable ({reason}); run `goldpan models pull`."
+                )
+        rr_backend, _rr_model, _rr_var = _probe_reranker_status(
+            active_provider, models_path
+        )
+
+    reranker_available = rr_backend == "onnx_reranker"
+    if not reranker_available:
+        residual_unknowns.append(
+            "Stage-2 cross-encoder reranker not ready; run `goldpan models pull --rerank` to enable."
+        )
+
+    if not verify_checksums:
+        residual_unknowns.append(
+            "Lightweight manifest/size check performed; pass verify_checksums=true for full SHA-256 verification."
+        )
+    completeness = "partial" if residual_unknowns else "complete"
+
+    fw_rep = FirewallReport(
+        mode="audit",
+        risk_score=0.0,
+        is_suspicious=False,
+        sanitized_count=0,
+        signals=[],
+    )
+    meta_obj = build_provenance_meta(fw_rep, source="goldpan://models")
+    payload = {
+        "models_dir": status["models_dir"],
+        "offline_mode": bool(status["offline_mode"]),
+        "active_provider": active_provider,
+        "recommended_variant": recommended_variant,
+        "embedding_backend": emb_backend,
+        "reranker_backend": rr_backend,
+        "reranker_available": reranker_available,
+        "session_loaded": session_loaded,
+        "onnxruntime_package_conflict": bool(ort_conflict),
+        "tokenizers_installed": tok_installed,
+        "models": status["models"],
+        "coverage": {
+            "completeness": completeness,
+            "checksum_mode": status["checksum_mode"],
+            "models_checked": len(status["models"]),
+        },
+        "residual_unknowns": residual_unknowns,
+        "_meta": meta_obj,
+    }
+    return build_tool_result(payload, meta=meta_obj)
 
 
 def handle_ocr(
@@ -802,6 +1078,65 @@ _DEFAULT_INGEST_BINARY_EXTS = frozenset({".pdf", ".docx"})
 _OCR_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _MAX_FAILED_FILES_REPORTED = 50
 _MAX_SKIPPED_FILES_REPORTED = 200
+_MAX_PRUNED_FILES_REPORTED = 200
+
+
+def _canonical_sync_root(path: Path) -> tuple[str, str]:
+    real = os.path.realpath(str(path))
+    norm = unicodedata.normalize("NFC", os.path.normcase(real)).replace("\\", "/")
+    norm = norm.rstrip("/")
+    if not norm:
+        norm = "/"
+    elif len(norm) == 2 and norm[1] == ":":
+        norm = f"{norm}/"
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:32]
+    return norm, digest
+
+
+def _normalize_rel_key(rel_posix: str) -> str:
+    nfc = unicodedata.normalize("NFC", rel_posix)
+    return nfc.lower() if os.name == "nt" else nfc
+
+
+def _stream_file_sha256(file_path: str) -> str:
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_delete_unreferenced(
+    chroma: Any, document_id: str, workspace: str
+) -> tuple[bool, list[str]]:
+    if is_real_chroma_manager(chroma) or hasattr(
+        chroma, "delete_document_if_unreferenced"
+    ):
+        deleted, phys = call_chroma_ws(
+            chroma,
+            "delete_document_if_unreferenced",
+            document_id,
+            workspace=workspace,
+        )
+        return bool(deleted), list(phys or [])
+    return False, []
+
+
+def _unlink_safe_physical_files(
+    paths: list[str],
+    ws_kb_dir: str,
+    *,
+    exclude_path: str | None = None,
+) -> None:
+    exclude_real = os.path.realpath(exclude_path) if exclude_path else None
+    for p in paths:
+        if not p:
+            continue
+        if exclude_real and os.path.realpath(p) == exclude_real:
+            continue
+        if is_path_within_dir(p, ws_kb_dir) and os.path.exists(p):
+            with contextlib.suppress(OSError):
+                os.remove(p)
 
 
 def handle_kb_ingest_dir(
@@ -815,11 +1150,16 @@ def handle_kb_ingest_dir(
     get_ocr_engine: Callable[[str], Any],
     progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Walk a local directory, sanitize via firewall, skip scanned PDFs without text layer, and ingest."""
+    """Walk a local directory, sanitize via firewall, incrementally hash-diff sync, and prune safe orphans."""
     del get_ocr_engine  # OCR runs through MarkItDownExtractor when enable_ocr=True.
     raw_path = str(arguments.get("path", "")).strip()
     if not raw_path or "\x00" in raw_path:
         raise ValueError("Invalid 'path' parameter.")
+
+    workspace = normalize_workspace(arguments.get("workspace"))
+    incremental = bool(arguments.get("incremental", True))
+    prune_orphans = bool(arguments.get("prune_orphans", True))
+    ws_kb_dir = str(resolve_workspace_kb_dir(kb_dir, workspace))
 
     resolved_dir, advisory_warnings = roots_guard.validate_path(raw_path)
     if not resolved_dir.exists() or not resolved_dir.is_dir():
@@ -843,7 +1183,7 @@ def handle_kb_ingest_dir(
         else _DEFAULT_INGEST_BINARY_EXTS
     )
     from ..kb.ids import compute_document_id
-    from ..scan.walker import RepoWalker
+    from ..scan.walker import RepoWalker, is_binary_file
 
     walker = RepoWalker(
         root_dir=resolved_dir,
@@ -854,7 +1194,29 @@ def handle_kb_ingest_dir(
     )
     check_cancelled = getattr(progress_callback, "check_cancelled", None)
 
+    # Initialize Chroma BEFORE walking so empty directories can prune orphans and acquire sync lock.
+    chroma = get_chroma()
+    is_real = is_real_chroma_manager(chroma)
+    _, sync_root_hash = _canonical_sync_root(resolved_dir)
+
+    if is_real:
+        sync_lock_cm: Any = chroma.acquire_sync_lock(
+            workspace, sync_root_hash, check_cancelled=check_cancelled
+        )
+    else:
+        lock_fn = getattr(chroma, "acquire_sync_lock", None)
+        sync_lock_cm = (
+            lock_fn(workspace, sync_root_hash, check_cancelled=check_cancelled)
+            if callable(lock_fn)
+            else contextlib.nullcontext()
+        )
+
     files_ingested = 0
+    files_added = 0
+    files_updated = 0
+    files_unchanged = 0
+    files_pruned = 0
+    pruned_files: list[str] = []
     chunks_indexed = 0
     skipped_files: list[dict[str, str]] = []
     skipped_total = 0
@@ -865,8 +1227,9 @@ def handle_kb_ingest_dir(
     walker_skipped = 0
     walker_unknowns: list[str] = []
     cap_hit = False
+    cancelled = False
     processed_count = 0
-    chroma: Any = None
+    seen_keys: set[str] = set()
 
     def _record_skip(rel_posix: str, reason: str) -> None:
         nonlocal skipped_total
@@ -880,98 +1243,325 @@ def handle_kb_ingest_dir(
         if len(failed_files) < _MAX_FAILED_FILES_REPORTED:
             failed_files.append({"path": rel_posix, "error": err})
 
-    gen = walker.walk()
-    while True:
-        try:
-            full_path, rel_posix = next(gen)
-        except StopIteration as stop:
-            if stop.value:
-                walker_skipped, walker_unknowns = stop.value
-            break
-
-        if callable(check_cancelled):
-            check_cancelled()
-
-        if processed_count >= max_files:
-            cap_hit = True
-            residual_unknowns.append(
-                f"Stopped after max_files={max_files}; remaining files were not ingested."
-            )
-            break
-        processed_count += 1
-
-        try:
-            if not is_path_within_dir(full_path, resolved_dir):
-                _record_skip(rel_posix, "OUTSIDE_ROOT_DIR")
-                continue
-            validated_file, file_adv = roots_guard.validate_path(full_path)
-            if file_adv:
-                residual_unknowns.extend(file_adv)
-            file_str = str(validated_file)
-            ext = os.path.splitext(file_str)[1].lower()
-
-            pipeline = _build_pipeline(
-                file_str,
-                api_key=api_key,
-                use_playwright_fallback=False,
-                firewall_mode=firewall_mode,
-                enable_ocr=enable_ocr,
-                progress_callback=None,
-            )
-            # Check raw extracted text BEFORE formatter adds '# <filename>' headings.
-            if ext == ".pdf" and not enable_ocr:
-                raw_check = pipeline.extractor.extract(file_str)
-                if not (raw_check.text or "").strip():
-                    _record_skip(rel_posix, "NO_TEXT_LAYER")
-                    continue
-            result = pipeline.process(file_str)
-            full_text = result.text or ""
-            if not full_text.strip():
-                if ext == ".pdf" and not enable_ocr:
-                    _record_skip(rel_posix, "NO_TEXT_LAYER")
-                else:
-                    _record_skip(rel_posix, "EMPTY_CONTENT")
-                continue
-
-            fw_rep = result.firewall or FirewallReport(mode=firewall_mode)
-            fw_reports.append(fw_rep)
-
-            if chroma is None:
-                chroma = get_chroma()
-
-            title = result.doc_info.title or os.path.basename(file_str)
-            doc_id = compute_document_id(full_text, file_str)
-            physical_path = _save_physical_kb_file(kb_dir, doc_id, file_str, full_text)
-            meta = {
-                "document_id": doc_id,
-                "title": title,
-                "source_url": None,
-                "file_path": file_str,
-                "relative_path": rel_posix,
-                "physical_file": physical_path,
-                **_firewall_metadata_fields(fw_rep),
+    with sync_lock_cm:
+        fts_index = getattr(chroma, "fts_index", None)
+        manifest_supported = fts_index is not None and hasattr(
+            fts_index, "get_sync_manifest"
+        )
+        manifest_map: dict[str, dict[str, Any]] = (
+            fts_index.get_sync_manifest(workspace, sync_root_hash)
+            if manifest_supported
+            else {}
+        )
+        if is_real or hasattr(chroma, "get_all_documents"):
+            existing_doc_ids: set[str] = {
+                str(d["id"])
+                for d in call_chroma_ws(
+                    chroma, "get_all_documents", workspace=workspace
+                )
+                if d.get("id")
             }
-            _, added_chunks = chroma.ingest_document_with_count(
-                document_id=doc_id,
-                text=full_text,
-                metadata=meta,
-                api_key=api_key,
-                prefer_local=prefer_local,
-            )
-            doc_cache.invalidate_kb(doc_id)
-            files_ingested += 1
-            chunks_indexed += int(added_chunks)
-        except PromptInjectionBlockedError as blocked:
-            _record_fail(rel_posix, f"PROMPT_INJECTION_BLOCKED: {blocked}")
-        except Exception as exc:
-            _record_fail(rel_posix, str(exc))
+        else:
+            existing_doc_ids = set()
 
-        if progress_callback is not None:
-            progress_callback(
-                float(processed_count),
-                float(max_files) if cap_hit else None,
-                f"Processed {processed_count} file(s): {rel_posix}",
-            )
+        embedding_backend = str(
+            getattr(chroma, "local_embedding_backend", "deterministic_fallback")
+        )
+        sync_options = f"{firewall_mode}|{int(enable_ocr)}|{int(prefer_local)}"
+        desired_target = (
+            "gemini_api"
+            if (api_key and not prefer_local)
+            else f"local_onnx:{embedding_backend}"
+        )
+        desired_options_hash = hashlib.sha256(
+            f"{sync_options}|{desired_target}".encode()
+        ).hexdigest()[:16]
+
+        gen = walker.walk()
+        while True:
+            try:
+                full_path, rel_posix = next(gen)
+            except StopIteration as stop:
+                if stop.value:
+                    walker_skipped, walker_unknowns = stop.value
+                break
+
+            try:
+                if callable(check_cancelled):
+                    check_cancelled()
+            except RequestCancelledError:
+                cancelled = True
+                residual_unknowns.append(
+                    "Sync cancelled mid-run; committed files retained and orphan pruning skipped."
+                )
+                raise
+
+            if processed_count >= max_files:
+                cap_hit = True
+                residual_unknowns.append(
+                    f"Stopped after max_files={max_files}; remaining files were not ingested and orphan pruning was skipped."
+                )
+                break
+            processed_count += 1
+
+            rel_key = _normalize_rel_key(rel_posix)
+            prev_entry = manifest_map.get(rel_key)
+            try:
+                if not is_path_within_dir(full_path, resolved_dir):
+                    _record_skip(rel_posix, "OUTSIDE_ROOT_DIR")
+                    if prev_entry is not None:
+                        seen_keys.add(rel_key)
+                    continue
+                validated_file, file_adv = roots_guard.validate_path(full_path)
+                if file_adv:
+                    residual_unknowns.extend(file_adv)
+                file_str = str(validated_file)
+                ext = os.path.splitext(file_str)[1].lower()
+                content_sha256 = _stream_file_sha256(file_str)
+
+                if (
+                    incremental
+                    and prev_entry is not None
+                    and prev_entry.get("content_sha256") == content_sha256
+                    and prev_entry.get("options_hash") == desired_options_hash
+                    and str(prev_entry.get("document_id")) in existing_doc_ids
+                ):
+                    files_unchanged += 1
+                    seen_keys.add(rel_key)
+                    continue
+
+                pipeline = _build_pipeline(
+                    file_str,
+                    api_key=api_key,
+                    use_playwright_fallback=False,
+                    firewall_mode=firewall_mode,
+                    enable_ocr=enable_ocr,
+                    progress_callback=None,
+                )
+                # Check raw extracted text BEFORE formatter adds '# <filename>' headings.
+                if ext == ".pdf" and not enable_ocr:
+                    raw_check = pipeline.extractor.extract(file_str)
+                    if not (raw_check.text or "").strip():
+                        if prev_entry is not None and manifest_supported:
+                            old_doc_id = str(prev_entry["document_id"])
+                            fts_index.delete_sync_entries(
+                                workspace, sync_root_hash, [rel_key]
+                            )
+                            deleted, old_phys = _atomic_delete_unreferenced(
+                                chroma, old_doc_id, workspace
+                            )
+                            if deleted:
+                                _unlink_safe_physical_files(old_phys, ws_kb_dir)
+                                existing_doc_ids.discard(old_doc_id)
+                                doc_cache.invalidate_kb(old_doc_id, workspace=workspace)
+                        seen_keys.add(rel_key)
+                        _record_skip(rel_posix, "NO_TEXT_LAYER")
+                        continue
+                result = pipeline.process(file_str)
+                full_text = result.text or ""
+                if not full_text.strip():
+                    if prev_entry is not None and manifest_supported:
+                        old_doc_id = str(prev_entry["document_id"])
+                        fts_index.delete_sync_entries(
+                            workspace, sync_root_hash, [rel_key]
+                        )
+                        deleted, old_phys = _atomic_delete_unreferenced(
+                            chroma, old_doc_id, workspace
+                        )
+                        if deleted:
+                            _unlink_safe_physical_files(old_phys, ws_kb_dir)
+                            existing_doc_ids.discard(old_doc_id)
+                            doc_cache.invalidate_kb(old_doc_id, workspace=workspace)
+                    seen_keys.add(rel_key)
+                    if ext == ".pdf" and not enable_ocr:
+                        _record_skip(rel_posix, "NO_TEXT_LAYER")
+                    else:
+                        _record_skip(rel_posix, "EMPTY_CONTENT")
+                    continue
+
+                fw_rep = result.firewall or FirewallReport(mode=firewall_mode)
+                fw_reports.append(fw_rep)
+
+                title = result.doc_info.title or os.path.basename(file_str)
+                new_doc_id = compute_document_id(full_text, file_str)
+                physical_path = _save_physical_kb_file(
+                    ws_kb_dir, new_doc_id, file_str, full_text
+                )
+                meta = {
+                    "document_id": new_doc_id,
+                    "title": title,
+                    "source_url": None,
+                    "file_path": file_str,
+                    "relative_path": rel_posix,
+                    "physical_file": physical_path,
+                    **_firewall_metadata_fields(fw_rep),
+                }
+                # Step 1: Ingest-before-delete for rollback safety.
+                actual_mode, added_chunks = call_chroma_ws(
+                    chroma,
+                    "ingest_document_with_count",
+                    document_id=new_doc_id,
+                    text=full_text,
+                    metadata=meta,
+                    api_key=api_key,
+                    prefer_local=prefer_local,
+                    workspace=workspace,
+                )
+                doc_cache.invalidate_kb(new_doc_id, workspace=workspace)
+                existing_doc_ids.add(new_doc_id)
+
+                # Step 2: Store actual_mode hash so Gemini-fallback auto-retries next sync.
+                actual_target = (
+                    "gemini_api"
+                    if actual_mode == "gemini_api"
+                    else f"local_onnx:{embedding_backend}"
+                )
+                stored_options_hash = hashlib.sha256(
+                    f"{sync_options}|{actual_target}".encode()
+                ).hexdigest()[:16]
+                if manifest_supported:
+                    fts_index.upsert_sync_entry(
+                        workspace=workspace,
+                        sync_root_hash=sync_root_hash,
+                        sync_root_path=str(resolved_dir),
+                        rel_key=rel_key,
+                        rel_posix=rel_posix,
+                        content_sha256=content_sha256,
+                        sync_options=sync_options,
+                        options_hash=stored_options_hash,
+                        document_id=new_doc_id,
+                        physical_file=physical_path,
+                        chunk_count=int(added_chunks),
+                        updated_at=datetime.now(UTC).isoformat(),
+                    )
+
+                # Step 3: Clean up previous doc_id atomically only after new commit succeeded.
+                if prev_entry is not None:
+                    files_updated += 1
+                    old_doc_id = str(prev_entry["document_id"])
+                    if old_doc_id != new_doc_id:
+                        deleted, old_phys = _atomic_delete_unreferenced(
+                            chroma, old_doc_id, workspace
+                        )
+                        if deleted:
+                            _unlink_safe_physical_files(
+                                old_phys,
+                                ws_kb_dir,
+                                exclude_path=physical_path,
+                            )
+                            existing_doc_ids.discard(old_doc_id)
+                            doc_cache.invalidate_kb(old_doc_id, workspace=workspace)
+                else:
+                    files_added += 1
+
+                seen_keys.add(rel_key)
+                files_ingested += 1
+                chunks_indexed += int(added_chunks)
+            except PromptInjectionBlockedError as blocked:
+                if prev_entry is not None:
+                    seen_keys.add(rel_key)
+                _record_fail(rel_posix, f"PROMPT_INJECTION_BLOCKED: {blocked}")
+            except Exception as exc:
+                if prev_entry is not None:
+                    seen_keys.add(rel_key)
+                _record_fail(rel_posix, str(exc))
+
+            if progress_callback is not None:
+                progress_callback(
+                    float(processed_count),
+                    float(max_files) if cap_hit else None,
+                    f"Processed {processed_count} file(s): {rel_posix}",
+                )
+
+        # Global + per-entry orphan pruning guards
+        walk_errors = int(getattr(walker, "walk_errors", 0))
+        has_walk_err_msg = any(
+            u.startswith(("Unreadable", "Permission", "Walk error"))
+            for u in walker_unknowns
+        )
+        unreadable_walk = (
+            walk_errors > 0
+            or has_walk_err_msg
+            or (not hasattr(walker, "walk_errors") and walker_skipped > 0)
+        )
+        if manifest_supported and manifest_map:
+            if not prune_orphans or cap_hit or cancelled:
+                pass
+            elif unreadable_walk:
+                residual_unknowns.append(
+                    "Orphan pruning skipped because directory walk encountered unreadable entries or errors."
+                )
+            elif failed_files:
+                residual_unknowns.append(
+                    f"Orphan pruning skipped because {len(failed_files)} file(s) failed to ingest."
+                )
+            elif not resolved_dir.exists():
+                residual_unknowns.append(
+                    "Orphan pruning skipped because sync root directory is missing or unmounted."
+                )
+            else:
+                for rk, entry in list(manifest_map.items()):
+                    if rk in seen_keys:
+                        continue
+                    entry_rel = str(entry.get("rel_posix") or rk)
+                    if walker.user_include_spec and not walker.user_include_spec.match_file(
+                        entry_rel
+                    ):
+                        residual_unknowns.append(
+                            f"Preserved indexed file not matching include filter: {entry_rel}"
+                        )
+                        continue
+                    if walker.user_exclude_spec and walker.user_exclude_spec.match_file(
+                        entry_rel
+                    ):
+                        residual_unknowns.append(
+                            f"Preserved indexed file matching exclude filter: {entry_rel}"
+                        )
+                        continue
+
+                    candidate_path = resolved_dir / entry_rel
+                    if not is_path_within_dir(candidate_path, resolved_dir):
+                        residual_unknowns.append(
+                            f"Preserved indexed file outside sync root: {entry_rel}"
+                        )
+                        continue
+                    if candidate_path.exists():
+                        ext_c = candidate_path.suffix.lower()
+                        try:
+                            st_size = candidate_path.stat().st_size
+                        except OSError:
+                            residual_unknowns.append(
+                                f"Preserved indexed file with unreadable stat: {entry_rel}"
+                            )
+                            continue
+                        if st_size > max_file_kb * 1024:
+                            residual_unknowns.append(
+                                f"Preserved indexed file exceeding max_file_kb={max_file_kb}: {entry_rel}"
+                            )
+                            continue
+                        if not enable_ocr and ext_c in _OCR_IMAGE_EXTS:
+                            residual_unknowns.append(
+                                f"Preserved indexed image while enable_ocr=False: {entry_rel}"
+                            )
+                            continue
+                        if ext_c not in allowed_binary and is_binary_file(candidate_path):
+                            residual_unknowns.append(
+                                f"Preserved indexed binary file skipped under current filter: {entry_rel}"
+                            )
+                            continue
+
+                    fts_index.delete_sync_entries(workspace, sync_root_hash, [rk])
+                    orphan_doc_id = str(entry["document_id"])
+                    deleted, orphan_phys = _atomic_delete_unreferenced(
+                        chroma, orphan_doc_id, workspace
+                    )
+                    if deleted:
+                        _unlink_safe_physical_files(orphan_phys, ws_kb_dir)
+                        existing_doc_ids.discard(orphan_doc_id)
+                        doc_cache.invalidate_kb(orphan_doc_id, workspace=workspace)
+                    files_pruned += 1
+                    if len(pruned_files) < _MAX_PRUNED_FILES_REPORTED:
+                        pruned_files.append(entry_rel)
 
     if walker_unknowns:
         residual_unknowns.extend(walker_unknowns[:20])
@@ -999,15 +1589,28 @@ def handle_kb_ingest_dir(
         else "complete"
     )
     payload = {
+        "workspace": workspace,
+        "incremental": incremental,
         "path": str(resolved_dir),
         "files_ingested": files_ingested,
+        "files_added": files_added,
+        "files_updated": files_updated,
+        "files_unchanged": files_unchanged,
+        "files_pruned": files_pruned,
+        "pruned_files": pruned_files,
         "chunks_indexed": chunks_indexed,
         "skipped_files": skipped_files,
         "failed_files": failed_files,
         "firewall": agg_fw.model_dump(),
         "coverage": {
             "completeness": completeness,
+            "workspace": workspace,
+            "incremental": incremental,
             "files_ingested": files_ingested,
+            "files_added": files_added,
+            "files_updated": files_updated,
+            "files_unchanged": files_unchanged,
+            "files_pruned": files_pruned,
             "files_skipped": skipped_total,
             "files_failed": failed_total,
             "walker_skipped": walker_skipped,

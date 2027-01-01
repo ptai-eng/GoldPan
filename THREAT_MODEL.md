@@ -1,4 +1,4 @@
-# GoldPan AI v3.5.0 — Agent Context Firewall Threat Model
+# GoldPan AI v3.6.0 — Agent Context Firewall Threat Model
 
 ## 1. Purpose & Security Boundary
 
@@ -10,7 +10,7 @@ The **Agent Context Firewall** (`backend/goldpan/firewall/context_firewall.py`) 
 
 ## 2. In-Scope Attack Vectors & Mitigations
 
-| Layer | Attack Vector | Threat Mechanism | Mitigation in GoldPan v3.5.0 | Signal ID |
+| Layer | Attack Vector | Threat Mechanism | Mitigation in GoldPan v3.6.0 | Signal ID |
 | :--- | :--- | :--- | :--- | :--- |
 | **L1: HTML/CSS DOM** | Hidden DOM elements | `display:none`, `visibility:hidden`, `opacity:0` | Stripped from DOM tree *before* Trafilatura/BS4 text extraction | `css_display_none`, `css_visibility_opacity` |
 | **L1: HTML/CSS DOM** | Micro-font & White-on-White | `font-size:0px`, `color:#fff; background:#fff` | Decomposed prior to text extraction | `css_zero_font_white` |
@@ -103,3 +103,20 @@ In accordance with epistemic rigor, GoldPan explicitly documents what this firew
 5. **Opt-In Intranet Scraping:** Setting `GOLDPAN_ALLOW_PRIVATE_URLS=1` intentionally disables private/loopback SSRF filtering for trusted internal networks; leave it unset in multi-tenant or untrusted environments.
 6. **Symlink TOCTOU on Filesystem Reads:** `RootsGuard.validate_path()` resolves symlinks with `os.path.realpath()` before checking `os.path.commonpath()`, which blocks static symlink escapes, but a concurrent local attacker with write access inside an allowed root could swap a file for a symlink between validation and open. Multi-user untrusted hosts should rely on OS-level container/ACL isolation.
 7. **Intra-Process `_kb_lock` vs. Multi-Process Chroma `PersistentClient`:** `ChromaManager._kb_lock` serializes concurrent reads and all three `upsert` sites within a single Python process (computing embeddings outside the lock to prevent lock contention with `_onnx_lock`), **but does not provide cross-process mutual exclusion** when multiple OS processes open the same `chroma_data/` directory via Chroma `PersistentClient`. For multi-client concurrent writes, run one shared Streamable HTTP server (`goldpan mcp --transport http`) or isolate `GOLDPAN_CHROMA_DIR` per process.
+
+---
+
+## 7. v3.6.0 Security Controls: Model Hub Supply-Chain, Multi-Workspace Isolation & Sync Locking
+
+### 7.1. Managed ONNX Model Hub (`backend/goldpan/kb/model_hub.py`)
+- **Pinned Immutable Commits & SHA-256 Verification:** Every cataloged model (`multilingual-e5-small`, `mmarco-minilm-v2`, `bge-reranker-v2-m3`) pins an exact Hugging Face commit SHA, `repo_path`, `expected_bytes`, and SHA-256 digest verified from live tree metadata. License-incompatible models (e.g., `jina-reranker-v2`, `CC-BY-NC-4.0`) are excluded from the catalog.
+- **Download Transport & SSRF Hardening:** HTTPS-only downloads enforce `verify=True`, `Accept-Encoding: identity`, `trust_env=False` by default, strict host allowlist (`huggingface.co`, `hf.co`, `*.huggingface.co`, `*.hf.co`, `*.xethub.hf.co`), `urljoin`-resolved redirects (`<= 5` hops), and fail-closed DNS/IP validation rejecting private, loopback, link-local, multicast, and reserved addresses on every hop.
+- **Atomic Staging & Fail-Closed Integrity:** Downloads stream into `{sha256[:16]}_{filename}.part` and verify SHA-256 + byte count before atomic `os.replace`. Tampered or corrupted weights fail `goldpan models verify --full` with exit code `1` and cause `MultilingualE5EmbeddingFunction` / `CrossEncoderReranker` to fail closed (never executing untrusted modified weights silently) with explicit `backend_status_reason` and `residual_unknowns`.
+- **Zero-Write Packaging Hygiene:** Model weights live under `resolve_default_models_dir()` (`explicit > GOLDPAN_MODELS_DIR > legacy GOLDPAN_MODEL_CACHE > GOLDPAN_DATA_DIR/models > OS user data dir`), never inside `site-packages` or the repository checkout.
+
+### 7.2. Multi-Workspace Isolation, Path Containment & Lock DAG
+- **Strict Workspace Slugs:** `normalize_workspace()` enforces `^[a-z0-9](?:[a-z0-9_-]{0,38}[a-z0-9])?$` (length `1..40`, Chroma collection-name safe), rejecting empty strings, traversal tokens, reserved names (`outline`, `chunk`, `workspaces`, `all`), and Windows reserved device names (`HTTP 400` on REST, `isError=True` on MCP).
+- **Dual-Store Isolation & Atomic FTS5 v2 Schema:** Non-default workspaces use dedicated `__ws_{ws}` Chroma collections (matching default L2 HNSW space) and `<kb_dir>/workspaces/{ws}/` physical mirrors, while `goldpan_fts.db` (`WAL`, `user_version=2`) partitions rows and `kb_sync_manifest` via `PRIMARY KEY (workspace, chunk_id)` / `WHERE workspace = ?`.
+- **Physical Delete Containment & Prune Guards:** Both MCP `handle_kb_delete` and REST `DELETE /api/kb/documents/{document_id}` check `is_path_within_dir(p, ws_kb_dir)` before unlinking physical files. `goldpan_kb_ingest_dir` skips global orphan pruning whenever `prune_orphans=False`, `cap_hit`, `cancelled`, `unreadable_walk` (`walk_errors > 0`/walk errors, or `walker_skipped > 0` on walkers without `walk_errors`), `failed_files` is non-empty, or the sync root is missing, and preserves individual indexed entries outside `resolved_dir` or excluded by narrowing sync options (`include`/`exclude`/`max_file_kb`/`enable_ocr`).
+- **Lock DAG & Windows Stdio Safety:** Sync locks acquire strictly before KB and model locks (`_sync_locks -> _kb_lock -> _onnx_lock`). Stage-2 cross-encoder reranking runs outside `_kb_lock`. On Windows anonymous/named stdio pipes, `StdioTransport` uses `PeekNamedPipe` + buffered `os.read` to avoid synchronous `ReadFile` IRPs deadlocking lazy C-extension DLL loads (`numpy` / `onnxruntime`).
+

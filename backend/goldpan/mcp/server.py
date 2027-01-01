@@ -62,6 +62,7 @@ from .tools import (
     handle_kb_ingest_dir,
     handle_kb_list,
     handle_kb_search,
+    handle_models_status,
     handle_ocr,
     handle_scan_repo,
     handle_task_cancel,
@@ -340,9 +341,14 @@ class GoldPanMCPServer:
                 doc_cache=self.doc_cache,
             )
         if name == "goldpan_kb_audit":
-            return handle_kb_audit(get_chroma=self._get_chroma)
+            return handle_kb_audit(arguments, get_chroma=self._get_chroma)
         if name == "goldpan_doctor":
             return handle_doctor(persist_directory=self._persist_directory)
+        if name == "goldpan_models_status":
+            return handle_models_status(
+                arguments,
+                get_loaded_chroma=lambda: self._chroma,
+            )
         if name == "goldpan_ocr":
             return handle_ocr(
                 arguments,

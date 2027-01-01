@@ -1,5 +1,6 @@
 """Pure helper utilities and shared KB URI/ID security primitives for GoldPan MCP (Tier 0)."""
 
+import inspect
 import os
 import re
 from collections.abc import Callable
@@ -10,14 +11,58 @@ from ..core.pipeline import GoldPanPipeline
 from ..core.schemas import FirewallReport
 from ..filters.heuristic_filter import HeuristicFilter
 from ..formatters.markdown_formatter import AIFriendlyMarkdownFormatter
+from ..kb.workspaces import DEFAULT_WORKSPACE, normalize_workspace
 
 VALID_FIREWALL_MODES = ("sanitize", "audit", "strict")
 
 _RE_KB_DOC_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _RE_CHUNK_INDEX = re.compile(r"^\d{1,6}$")
 _RE_CTRL_CHARS = re.compile(r"[\x00-\x1f]")
+_RESERVED_KB_DOC_IDS = frozenset({"outline", "chunk"})
 
 ProgressCallback = Callable[[float, float | None, str | None], None]
+
+
+def is_real_chroma_manager(obj: Any) -> bool:
+    """Return True iff ``obj`` is a real ``ChromaManager`` instance (bare-wheel safe)."""
+    try:
+        from ..kb.chroma_manager import ChromaManager
+    except ImportError:
+        return False
+    return isinstance(obj, ChromaManager)
+
+
+def call_chroma_ws(
+    chroma: Any,
+    method_name: str,
+    *args: Any,
+    workspace: str = DEFAULT_WORKSPACE,
+    **kwargs: Any,
+) -> Any:
+    """Fail-closed adapter forwarding ``workspace=`` to ``ChromaManager`` and compatible fakes.
+
+    On real ``ChromaManager`` instances, ``workspace=`` is always passed unconditionally.
+    Only for non-``ChromaManager`` test fakes whose method signature lacks ``workspace``
+    is the keyword omitted when ``workspace == "default"``; non-default workspaces raise ``TypeError``.
+    """
+    ws = normalize_workspace(workspace)
+    method = getattr(chroma, method_name)
+    if is_real_chroma_manager(chroma):
+        return method(*args, workspace=ws, **kwargs)
+    try:
+        sig = inspect.signature(method)
+        accepts_ws = "workspace" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_ws = False
+    if accepts_ws:
+        return method(*args, workspace=ws, **kwargs)
+    if ws == DEFAULT_WORKSPACE:
+        return method(*args, **kwargs)
+    raise TypeError(
+        f"{type(chroma).__name__}.{method_name} does not accept workspace={ws!r}."
+    )
 
 
 class ResourceNotFoundError(LookupError):
@@ -35,18 +80,20 @@ def validate_kb_doc_id(raw: str) -> str:
     cleaned = raw.strip()
     if cleaned in ("", ".", "..") or "/" in cleaned or "\\" in cleaned:
         raise ValueError(f"Invalid KB document_id: {raw!r}")
+    if cleaned.lower() in _RESERVED_KB_DOC_IDS:
+        raise ValueError(f"Reserved KB document_id not allowed: {raw!r}")
     if not _RE_KB_DOC_ID.match(cleaned):
         raise ValueError(f"Invalid KB document_id format: {raw!r}")
     return cleaned
 
 
-def parse_goldpan_uri(uri: str) -> tuple[str, ...]:
+def parse_goldpan_uri(uri: str) -> tuple[str | None, ...]:
     """Strictly parse and validate a ``goldpan://`` resource URI before percent-decoding.
 
-    Allowed routes:
-    - ``("kb", doc_id)``
-    - ``("kb", doc_id, "outline")``
-    - ``("kb", doc_id, "chunk", index_str)``
+    Allowed routes (distinguishing implicit ``None`` vs explicit workspace ``str``):
+    - ``("kb", ws_or_none, doc_id)``
+    - ``("kb", ws_or_none, doc_id, "outline")``
+    - ``("kb", ws_or_none, doc_id, "chunk", index_str)``
     - ``("doctor", "status")``
     """
     if not isinstance(uri, str) or not uri.strip():
@@ -88,16 +135,33 @@ def parse_goldpan_uri(uri: str) -> tuple[str, ...]:
         raise ValueError(f"Unsupported doctor resource URI: {uri!r}")
 
     # netloc == "kb"
-    doc_id = validate_kb_doc_id(decoded_segments[0])
-    if len(decoded_segments) == 1:
-        return ("kb", doc_id)
-    if len(decoded_segments) == 2 and decoded_segments[1] == "outline":
-        return ("kb", doc_id, "outline")
-    if len(decoded_segments) == 3 and decoded_segments[1] == "chunk":
-        idx_str = decoded_segments[2]
+    n_seg = len(decoded_segments)
+    if n_seg == 1:
+        return ("kb", None, validate_kb_doc_id(decoded_segments[0]))
+    if n_seg == 2:
+        first, second = decoded_segments
+        if second == "outline":
+            return ("kb", None, validate_kb_doc_id(first), "outline")
+        return ("kb", normalize_workspace(first), validate_kb_doc_id(second))
+    if n_seg == 3:
+        first, second, third = decoded_segments
+        if second == "chunk":
+            if not _RE_CHUNK_INDEX.match(third):
+                raise ValueError(f"Invalid chunk index in resource URI: {uri!r}")
+            return ("kb", None, validate_kb_doc_id(first), "chunk", third)
+        if third == "outline":
+            return (
+                "kb",
+                normalize_workspace(first),
+                validate_kb_doc_id(second),
+                "outline",
+            )
+        raise ValueError(f"Unsupported KB resource URI: {uri!r}")
+    if n_seg == 4 and decoded_segments[2] == "chunk":
+        ws_raw, doc_raw, _, idx_str = decoded_segments
         if not _RE_CHUNK_INDEX.match(idx_str):
             raise ValueError(f"Invalid chunk index in resource URI: {uri!r}")
-        return ("kb", doc_id, "chunk", idx_str)
+        return ("kb", normalize_workspace(ws_raw), validate_kb_doc_id(doc_raw), "chunk", idx_str)
     raise ValueError(f"Unsupported KB resource URI: {uri!r}")
 
 

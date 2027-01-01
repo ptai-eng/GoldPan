@@ -69,6 +69,7 @@ class RepoWalker:
             if self.exclude_patterns
             else None
         )
+        self.walk_errors = 0
 
     def _load_root_gitignore(self) -> pathspec.PathSpec | None:
         gi_path = self.root_dir / ".gitignore"
@@ -88,6 +89,7 @@ class RepoWalker:
         Returns a tuple of (files_skipped_count, residual_unknowns).
         """
         files_skipped = 0
+        self.walk_errors = 0
         residual_unknowns: list[str] = []
         visited_inodes: set[tuple[int, int]] = set()
 
@@ -96,8 +98,15 @@ class RepoWalker:
             self.root_dir: self.root_spec
         }
 
+        def _on_walk_error(err: OSError) -> None:
+            nonlocal files_skipped
+            self.walk_errors += 1
+            files_skipped += 1
+            target = getattr(err, "filename", None) or str(self.root_dir)
+            residual_unknowns.append(f"Unreadable directory during walk: {target} ({err})")
+
         for dirpath, dirnames, filenames in os.walk(
-            str(self.root_dir), followlinks=False
+            str(self.root_dir), followlinks=False, onerror=_on_walk_error
         ):
             current_dir = Path(dirpath).resolve()
 
@@ -197,6 +206,7 @@ class RepoWalker:
                         )
                         continue
                 except OSError:
+                    self.walk_errors += 1
                     files_skipped += 1
                     residual_unknowns.append(f"Unreadable file metadata: {rel_posix}")
                     continue

@@ -114,7 +114,7 @@ def _annotations(
 def get_tool_definitions(
     protocol_version: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return full MCP tool definitions for all 14 GoldPan tools."""
+    """Return full MCP tool definitions for all 15 GoldPan tools."""
     include_task_execution = protocol_version is None or version_gte(
         protocol_version, "2025-11-25"
     )
@@ -179,6 +179,11 @@ def get_tool_definitions(
                         "type": "boolean",
                         "default": False,
                         "description": "If true, wraps returned markdown in <untrusted_document_content> XML spotlight tags.",
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "Target KB workspace slug when ingest_to_kb=true.",
                     },
                 },
                 "required": ["source"],
@@ -251,6 +256,11 @@ def get_tool_definitions(
                         "enum": ["sanitize", "audit", "strict"],
                         "default": "sanitize",
                         "description": "Agent Context Firewall mode applied before saving to KB/*.md and indexing.",
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "Target KB workspace slug (default: 'default').",
                     },
                 },
                 "required": ["markdown", "title"],
@@ -339,16 +349,36 @@ def get_tool_definitions(
                         "type": "string",
                         "description": "Optional official document number filter (case-insensitive NFC).",
                     },
+                    "workspace": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "Target KB workspace slug (default: 'default').",
+                    },
+                    "rerank": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Opt-in Stage-2 cross-encoder reranking (gracefully falls back to Stage-1 RRF if weights are missing).",
+                    },
                 },
                 "required": ["query"],
             },
             "outputSchema": {
                 "type": "object",
                 "properties": {
+                    "workspace": {"type": "string"},
                     "query": {"type": "string"},
                     "detail": {"type": "string"},
                     "results_count": {"type": "integer"},
-                    "results": {"type": "array", "items": {"type": "object", "additionalProperties": True}},
+                    "results": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "rerank_score": {"type": ["number", "null"]},
+                            },
+                            "additionalProperties": True,
+                        },
+                    },
                     "filters": {"type": "object", "additionalProperties": True},
                     "coverage": COVERAGE_SCHEMA,
                     "residual_unknowns": {"type": "array", "items": {"type": "string"}},
@@ -394,11 +424,21 @@ def get_tool_definitions(
                         "type": "string",
                         "description": "Optional opaque pagination cursor returned by a previous call.",
                     },
+                    "workspace": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "Target KB workspace slug (default: 'default').",
+                    },
                 },
             },
             "outputSchema": {
                 "type": "object",
                 "properties": {
+                    "workspace": {"type": "string"},
+                    "available_workspaces": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
                     "total_documents": {"type": "integer"},
                     "count": {"type": "integer"},
                     "limit": {"type": ["integer", "null"]},
@@ -453,6 +493,11 @@ def get_tool_definitions(
                         "type": "string",
                         "description": "UUID of the document to delete.",
                     },
+                    "workspace": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "Target KB workspace slug (default: 'default').",
+                    },
                 },
                 "required": ["document_id"],
             },
@@ -486,7 +531,18 @@ def get_tool_definitions(
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "workspace": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "Target KB workspace slug (default: 'default').",
+                    },
+                    "all_workspaces": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Scan every known workspace when true.",
+                    },
+                },
             },
             "outputSchema": {
                 "type": "object",
@@ -547,6 +603,17 @@ def get_tool_definitions(
                     "sample_embed_ms": {"type": "number"},
                     "embedding_model": {"type": "string"},
                     "embedding_dimension": {"type": "integer"},
+                    "embedding_backend": {"type": "string"},
+                    "embedding_variant": {"type": ["string", "null"]},
+                    "embedding_model_path": {"type": ["string", "null"]},
+                    "models_dir": {"type": "string"},
+                    "legacy_model_cache_warning": {"type": ["string", "null"]},
+                    "tokenizers_installed": {"type": "boolean"},
+                    "reranker_backend": {"type": "string"},
+                    "reranker_model": {"type": ["string", "null"]},
+                    "index_backend_mismatch": {"type": "boolean"},
+                    "index_backend_mismatch_warning": {"type": ["string", "null"]},
+                    "workspaces": {"type": "array", "items": {"type": "string"}},
                     "persist_dir": {"type": "string"},
                     "sqlite_fts5_db": {"type": "string"},
                     "sqlite_fts5_exists": {"type": "boolean"},
@@ -812,6 +879,11 @@ def get_tool_definitions(
                         "minimum": 1,
                         "maximum": 6,
                     },
+                    "workspace": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "KB workspace slug when source is a KB reference (kb:<doc_id>).",
+                    },
                 },
                 "required": ["source"],
             },
@@ -895,6 +967,11 @@ def get_tool_definitions(
                     "spotlight": {"type": "boolean", "default": True},
                     "use_playwright_fallback": {"type": "boolean", "default": True},
                     "enable_ocr": {"type": "boolean", "default": True},
+                    "workspace": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "KB workspace slug when reading a KB reference.",
+                    },
                 },
             },
             "outputSchema": {
@@ -1120,6 +1197,21 @@ def get_tool_definitions(
                         "default": True,
                         "description": "Use local ONNX embeddings (default True).",
                     },
+                    "workspace": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "Target KB workspace slug (default: 'default').",
+                    },
+                    "incremental": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Skip unchanged files using SHA-256 + options hash manifest diffing.",
+                    },
+                    "prune_orphans": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Prune previously synced orphans deleted from disk (subject to safety guards).",
+                    },
                     "async_mode": {
                         "type": "boolean",
                         "default": False,
@@ -1133,8 +1225,18 @@ def get_tool_definitions(
                     {
                         "type": "object",
                         "properties": {
+                            "workspace": {"type": "string"},
+                            "incremental": {"type": "boolean"},
                             "path": {"type": "string"},
                             "files_ingested": {"type": "integer"},
+                            "files_added": {"type": "integer"},
+                            "files_updated": {"type": "integer"},
+                            "files_unchanged": {"type": "integer"},
+                            "files_pruned": {"type": "integer"},
+                            "pruned_files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
                             "chunks_indexed": {"type": "integer"},
                             "skipped_files": {
                                 "type": "array",
@@ -1181,6 +1283,88 @@ def get_tool_definitions(
                     },
                     ASYNC_TASK_HANDLE_SCHEMA,
                 ]
+            },
+        },
+        {
+            "name": "goldpan_models_status",
+            "title": "Inspect Local ONNX Model Hub Status",
+            "description": (
+                "Read-only, offline-only, zero-ORT-session inspection of managed local ONNX models "
+                "(E5 embedder and cross-encoder rerankers), checksums, and recommended variant for "
+                "the active hardware provider. Safe on bare wheels without [kb]."
+            ),
+            "annotations": _annotations(
+                "Inspect Local ONNX Model Hub Status",
+                read_only=True,
+                destructive=False,
+                idempotent=True,
+                open_world=False,
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "verify_checksums": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Recompute streaming SHA-256 across installed files when true.",
+                    },
+                    "model_id": {
+                        "type": "string",
+                        "description": "Optional catalog model ID filter.",
+                    },
+                },
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "models_dir": {"type": "string"},
+                    "offline_mode": {"type": "boolean"},
+                    "active_provider": {"type": "string"},
+                    "recommended_variant": {"type": "string"},
+                    "embedding_backend": {"type": "string"},
+                    "reranker_backend": {"type": "string"},
+                    "reranker_available": {"type": "boolean"},
+                    "session_loaded": {"type": "boolean"},
+                    "onnxruntime_package_conflict": {"type": "boolean"},
+                    "tokenizers_installed": {"type": "boolean"},
+                    "models": {"type": "array", "items": {"type": "object"}},
+                    "coverage": {
+                        "type": "object",
+                        "properties": {
+                            "completeness": {"type": "string"},
+                            "checksum_mode": {"type": "string"},
+                            "models_checked": {"type": "integer"},
+                        },
+                        "required": [
+                            "completeness",
+                            "checksum_mode",
+                            "models_checked",
+                        ],
+                        "additionalProperties": True,
+                    },
+                    "residual_unknowns": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "_meta": PROVENANCE_META_SCHEMA,
+                },
+                "required": [
+                    "models_dir",
+                    "offline_mode",
+                    "active_provider",
+                    "recommended_variant",
+                    "embedding_backend",
+                    "reranker_backend",
+                    "reranker_available",
+                    "session_loaded",
+                    "onnxruntime_package_conflict",
+                    "tokenizers_installed",
+                    "models",
+                    "coverage",
+                    "residual_unknowns",
+                    "_meta",
+                ],
+                "additionalProperties": True,
             },
         },
     ]

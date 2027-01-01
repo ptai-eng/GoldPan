@@ -96,7 +96,7 @@ def test_mcp_stdio_zero_stdout_pollution(tmp_path: Path) -> None:
 
     assert set(by_id) == {1, 2, 3, 4}
     assert by_id[1]["result"]["serverInfo"]["name"] == "goldpan-mcp"
-    assert len(by_id[2]["result"]["tools"]) == 14
+    assert len(by_id[2]["result"]["tools"]) == 15
     assert "content" in by_id[3]["result"]
     assert by_id[4]["error"]["code"] == -32002
 
@@ -548,7 +548,13 @@ def test_fastapi_thread_safety_cors_and_search_endpoint(
     recorded_search: list[dict] = []
 
     def fake_ingest_document(
-        document_id, text, metadata=None, *, api_key=None, prefer_local=None
+        document_id,
+        text,
+        metadata=None,
+        *,
+        api_key=None,
+        prefer_local=None,
+        workspace="default",
     ):
         assert backend_main.chroma_manager.api_key == orig_api_key
         assert backend_main.chroma_manager.prefer_local == orig_prefer_local
@@ -556,14 +562,33 @@ def test_fastapi_thread_safety_cors_and_search_endpoint(
         return "local_onnx"
 
     def fake_ingest_with_count(
-        document_id, text, metadata=None, *, api_key=None, prefer_local=None
+        document_id,
+        text,
+        metadata=None,
+        *,
+        api_key=None,
+        prefer_local=None,
+        workspace="default",
     ):
         mode = fake_ingest_document(
-            document_id, text, metadata, api_key=api_key, prefer_local=prefer_local
+            document_id,
+            text,
+            metadata,
+            api_key=api_key,
+            prefer_local=prefer_local,
+            workspace=workspace,
         )
         return mode, 1
 
-    def fake_search_with_citations(query, n_results=3, *, api_key=None):
+    def fake_search_with_citations(
+        query,
+        n_results=3,
+        *,
+        api_key=None,
+        workspace="default",
+        rerank=False,
+        rerank_top_n=20,
+    ):
         assert backend_main.chroma_manager.api_key == orig_api_key
         assert backend_main.chroma_manager.prefer_local == orig_prefer_local
         recorded_search.append({"query": query, "api_key": api_key})
@@ -592,10 +617,38 @@ def test_fastapi_thread_safety_cors_and_search_endpoint(
         "ingest_document_with_count",
         fake_ingest_with_count,
     )
+    def fake_search_with_diagnostics(
+        query,
+        n_results=3,
+        *,
+        api_key=None,
+        workspace="default",
+        rerank=False,
+        rerank_top_n=20,
+    ):
+        hits = fake_search_with_citations(
+            query,
+            n_results=n_results,
+            api_key=api_key,
+            workspace=workspace,
+            rerank=rerank,
+            rerank_top_n=rerank_top_n,
+        )
+        return hits, {
+            "embedding_backend": "deterministic_fallback",
+            "reranker_applied": False,
+            "reranker_backend": "not_requested",
+        }
+
     monkeypatch.setattr(
         backend_main.chroma_manager,
         "search_with_citations",
         fake_search_with_citations,
+    )
+    monkeypatch.setattr(
+        backend_main.chroma_manager,
+        "search_with_diagnostics",
+        fake_search_with_diagnostics,
     )
     monkeypatch.setattr(backend_main.genai, "Client", lambda api_key: fake_genai_client)
 

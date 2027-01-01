@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -17,12 +18,19 @@ from ..core.paths import require_extra, resolve_default_kb_dir
 from ..filters.vn_encoding import fold_vietnamese_diacritics, normalize_vietnamese_text
 from ..firewall.context_firewall import AgentContextFirewall
 from .chunker import HierarchicalBreadcrumbChunker
-from .fts_index import SQLiteFTS5Index, normalize_filter_value
+from .fts_index import SQLiteFTS5Index, is_stopword_token, normalize_filter_value
 from .ids import compute_document_id
 from .onnx_embedder import (
     LegacyMiniLMEmbeddingFunction,
     MultilingualE5EmbeddingFunction,
     resolve_default_chroma_dir,
+)
+from .workspaces import (
+    DEFAULT_WORKSPACE,
+    normalize_workspace,
+    parse_workspace_from_collection_name,
+    resolve_workspace_kb_dir,
+    workspace_collection_names,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,27 +55,65 @@ def _fold_vietnamese_diacritics(text: str) -> str:
 
 
 def _tokenize_multilingual(text: str) -> list[str]:
-    """
-    Produces both NFC-accented unigrams and ASCII-folded unigrams + bigrams
-    for Vietnamese & multilingual BM25 lexical scoring.
-    """
+    """Produces diacritic-aware stopword-filtered NFC unigrams, folded unigrams, and bigrams."""
     nfc_text, _ = normalize_vietnamese_text(text)
     nfc_lower = nfc_text.lower()
     raw_words = re.findall(r"\w+", nfc_lower, flags=re.UNICODE)
     if not raw_words:
         return []
 
-    folded_words = [_fold_vietnamese_diacritics(w) for w in raw_words]
-    tokens = list(raw_words)
-    for fw in folded_words:
-        if fw and fw not in raw_words:
+    kept_pairs: list[tuple[str, str]] = []
+    for rw in raw_words:
+        fw = _fold_vietnamese_diacritics(rw)
+        # Accented VN tokens are checked ONLY against accented stopwords (preserves tài/bảo/cơ/cổ/dược).
+        # Pure ASCII tokens are checked against _VN_STOPWORDS (drops from/and/an/to/cua/trong).
+        if is_stopword_token(rw, fw):
+            continue
+        kept_pairs.append((rw, fw))
+
+    if not kept_pairs:
+        return []
+
+    tokens: list[str] = []
+    seen_nfc: set[str] = set()
+    for rw, fw in kept_pairs:
+        tokens.append(rw)
+        seen_nfc.add(rw)
+        if fw and fw != rw and fw not in seen_nfc:
             tokens.append(fw)
 
-    for i in range(len(folded_words) - 1):
-        if folded_words[i] and folded_words[i + 1]:
-            tokens.append(f"{folded_words[i]}_{folded_words[i + 1]}")
+    for i in range(len(kept_pairs) - 1):
+        fw1 = kept_pairs[i][1]
+        fw2 = kept_pairs[i + 1][1]
+        if fw1 and fw2:
+            tokens.append(f"{fw1}_{fw2}")
 
     return tokens
+
+
+_RE_FRONTMATTER = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n*", flags=re.DOTALL)
+_RE_FM_LINE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+
+
+def _parse_and_strip_frontmatter(content: str) -> tuple[dict[str, str], str]:
+    """Extract optional YAML frontmatter keys (e.g. goldpan_document_id) and return stripped body."""
+    m = _RE_FRONTMATTER.match(content or "")
+    if not m:
+        return {}, (content or "").strip()
+    fm: dict[str, str] = {}
+    for line in m.group(1).splitlines():
+        lm = _RE_FM_LINE.match(line.strip())
+        if lm:
+            k = lm.group(1).strip()
+            v = lm.group(2).strip().strip('"').strip("'")
+            if k and v:
+                fm[k] = v
+    body = content[m.end() :].strip()
+    return fm, body
+
+
+def _norm_real_path(path: str | Path) -> str:
+    return os.path.normcase(os.path.realpath(str(path)))
 
 
 def _sanitize_metadata(metadata: dict | None, document_id: str) -> dict:
@@ -321,12 +367,24 @@ class ChromaManager:
         persist_dir: str | None = None,
         embedding_model: str = "multilingual-e5-small",
         device_override: str | None = None,
+        *,
+        models_dir: str | Path | None = None,
+        force_deterministic: bool = False,
+        reranker_model_id: str | None = None,
     ) -> None:
         resolved_dir = resolve_default_chroma_dir(persist_directory or persist_dir)
         self.persist_directory = str(resolved_dir)
         self.persist_dir = self.persist_directory
         self.embedding_model = embedding_model
         self.device_override = device_override
+        self.models_dir = models_dir
+        self.force_deterministic = bool(force_deterministic)
+        self._reranker_model_id = reranker_model_id
+        self._reranker: Any = None
+        self._reranker_init_lock = threading.Lock()
+        self._workspace_backends_cache: dict[str, frozenset[str]] = {}
+        self._sync_locks: dict[tuple[str, str], tuple[threading.Lock, int]] = {}
+        self._sync_locks_guard = threading.Lock()
         os.makedirs(self.persist_directory, exist_ok=True)
         self._kb_lock = threading.RLock()
 
@@ -356,7 +414,9 @@ class ChromaManager:
         else:
             self.collection_name = self.COLLECTION_V3
             self.local_ef = MultilingualE5EmbeddingFunction(
-                device_override=device_override
+                device_override=device_override,
+                models_dir=models_dir,
+                force_deterministic=force_deterministic,
             )
             self.embedder = self.local_ef
             self.fts_index = SQLiteFTS5Index(
@@ -383,6 +443,286 @@ class ChromaManager:
 
         self.api_key: str | None = None
         self.prefer_local: bool = prefer_local
+
+    @property
+    def local_embedding_backend(self) -> str:
+        return str(getattr(self.local_ef, "embedding_backend", "deterministic_fallback"))
+
+    @property
+    def local_provider_selection(self) -> Any:
+        return getattr(self.local_ef, "provider_selection", None)
+
+    @property
+    def reranker(self) -> Any:
+        """Lazily create CrossEncoderReranker without loading ORT weights."""
+        if self._reranker is None:
+            with self._reranker_init_lock:
+                if self._reranker is None:
+                    from .reranker import CrossEncoderReranker
+
+                    self._reranker = CrossEncoderReranker(
+                        model_id=self._reranker_model_id,
+                        device_override=self.device_override,
+                        models_dir=self.models_dir,
+                        force_disabled=self.force_deterministic,
+                    )
+        return self._reranker
+
+    @reranker.setter
+    def reranker(self, value: Any) -> None:
+        with self._reranker_init_lock:
+            self._reranker = value
+
+    @contextlib.contextmanager
+    def acquire_sync_lock(
+        self,
+        workspace: str,
+        sync_root_hash: str,
+        *,
+        check_cancelled: Callable[[], None] | None = None,
+    ) -> Iterator[None]:
+        """Acquire refcounted cancellable per-(workspace, sync_root_hash) outermost sync lock."""
+        ws = normalize_workspace(workspace)
+        key = (ws, sync_root_hash)
+        with self._sync_locks_guard:
+            lock, refcount = self._sync_locks.get(key, (threading.Lock(), 0))
+            self._sync_locks[key] = (lock, refcount + 1)
+
+        acquired = False
+        try:
+            while not acquired:
+                if check_cancelled is not None:
+                    check_cancelled()
+                acquired = lock.acquire(timeout=0.25)
+            yield
+        finally:
+            if acquired:
+                lock.release()
+            with self._sync_locks_guard:
+                cur_entry = self._sync_locks.get(key)
+                if cur_entry is not None:
+                    cur_lock, cur_refs = cur_entry
+                    if cur_refs <= 1:
+                        self._sync_locks.pop(key, None)
+                    else:
+                        self._sync_locks[key] = (cur_lock, cur_refs - 1)
+
+    def _get_workspace_collections(
+        self, workspace: str, *, create: bool
+    ) -> tuple[Any | None, Any | None, Any | None]:
+        """Resolve ``(local_col, gemini_col, legacy_col)`` for ``workspace``. Caller holds ``_kb_lock``."""
+        ws = normalize_workspace(workspace)
+        if ws == DEFAULT_WORKSPACE:
+            return (self.local_collection, self.gemini_collection, self.legacy_collection)
+
+        if self.embedding_model == "all-MiniLM-L6-v2":
+            local_name = f"{self.COLLECTION_V2_LEGACY}__ws_{ws}"
+            _, gemini_name = workspace_collection_names(ws)
+        else:
+            local_name, gemini_name = workspace_collection_names(ws)
+
+        def _get_optional(name: str) -> Any | None:
+            try:
+                return self.client.get_collection(name=name)
+            except ValueError:
+                return None
+            except Exception as exc:
+                # chromadb 1.x raises chromadb.errors.NotFoundError
+                if exc.__class__.__name__ == "NotFoundError":
+                    return None
+                raise
+
+        if not create:
+            return (_get_optional(local_name), _get_optional(gemini_name), None)
+
+        local_meta = (
+            {
+                "description": f"GoldPan Legacy v2 Knowledge Base (workspace={ws})",
+                "embedding_model": "all-MiniLM-L6-v2",
+                "dimension": 384,
+                "schema_version": "2.1",
+                "workspace": ws,
+            }
+            if self.embedding_model == "all-MiniLM-L6-v2"
+            else {
+                "description": f"GoldPan AI v3.6 Multilingual E5 Knowledge Base (workspace={ws})",
+                "embedding_model": "intfloat/multilingual-e5-small",
+                "dimension": 384,
+                "schema_version": "3.6",
+                "workspace": ws,
+            }
+        )
+        # Preserve default L2 HNSW space parity (no custom hnsw:space override).
+        local_col = self.client.get_or_create_collection(
+            name=local_name,
+            embedding_function=self.local_ef,
+            metadata=local_meta,
+        )
+        gemini_col = self.client.get_or_create_collection(
+            name=gemini_name,
+            metadata={"workspace": ws, "schema_version": "3.6"},
+        )
+        return (local_col, gemini_col, None)
+
+    def list_workspaces(self) -> list[str]:
+        """Return sorted distinct workspace slugs (always includes 'default')."""
+        found: set[str] = {DEFAULT_WORKSPACE}
+        with self._kb_lock:
+            try:
+                for col in self.client.list_collections():
+                    col_name = col.name if hasattr(col, "name") else str(col)
+                    ws = parse_workspace_from_collection_name(col_name)
+                    if ws is not None:
+                        found.add(ws)
+            except Exception:
+                pass
+            if self.fts_index is not None:
+                with contextlib.suppress(Exception):
+                    found.update(self.fts_index.list_workspaces())
+        return sorted(found)
+
+    def get_collection_counts(
+        self, workspace: str = DEFAULT_WORKSPACE
+    ) -> dict[str, int]:
+        """Thread-safe collection chunk counts for ``workspace``."""
+        ws = normalize_workspace(workspace)
+        with self._kb_lock:
+            local_col, gemini_col, legacy_col = self._get_workspace_collections(
+                ws, create=False
+            )
+            local_n = int(local_col.count()) if local_col is not None else 0
+            gemini_n = int(gemini_col.count()) if gemini_col is not None else 0
+            legacy_n = int(legacy_col.count()) if legacy_col is not None else 0
+            fts_n = (
+                int(self.fts_index.count(workspace=ws))
+                if self.fts_index is not None
+                else 0
+            )
+        return {
+            "local_chunks": local_n,
+            "gemini_chunks": gemini_n,
+            "legacy_chunks": legacy_n,
+            "fts5_chunks": fts_n,
+        }
+
+    def get_document_chunks(
+        self, doc_id: str, workspace: str = DEFAULT_WORKSPACE
+    ) -> list[tuple[int, str, dict[str, Any]]]:
+        """Thread-safe sorted ``(chunk_index, text, metadata)`` fetch for a KB document."""
+        ws = normalize_workspace(workspace)
+        rows: list[tuple[int, str, dict[str, Any]]] = []
+        with self._kb_lock:
+            cols = self._get_workspace_collections(ws, create=False)
+            for col in cols:
+                if col is None:
+                    continue
+                try:
+                    data = col.get(
+                        where={"document_id": doc_id},
+                        include=["documents", "metadatas"],
+                    )
+                except Exception:
+                    continue
+                docs = data.get("documents") or []
+                metas = data.get("metadatas") or [{}] * len(docs)
+                for idx, (txt, meta) in enumerate(zip(docs, metas, strict=False)):
+                    m = meta or {}
+                    ci = m.get("chunk_index", idx)
+                    try:
+                        ci_int = int(ci)
+                    except (TypeError, ValueError):
+                        ci_int = idx
+                    rows.append((ci_int, str(txt or ""), dict(m)))
+        rows.sort(key=lambda item: item[0])
+        return rows
+
+    def get_chunk_by_index(
+        self,
+        doc_id: str,
+        chunk_index: int,
+        workspace: str = DEFAULT_WORKSPACE,
+    ) -> tuple[str | None, str, dict[str, Any], int]:
+        """Thread-safe single-chunk lookup returning ``(chunk_id, text, metadata, total_chunks)``."""
+        ws = normalize_workspace(workspace)
+        with self._kb_lock:
+            cols = self._get_workspace_collections(ws, create=False)
+            for col in cols:
+                if col is None:
+                    continue
+                try:
+                    data = col.get(
+                        where={"document_id": doc_id},
+                        include=["documents", "metadatas"],
+                    )
+                except Exception:
+                    continue
+                ids = data.get("ids") or []
+                docs = data.get("documents") or []
+                metas = data.get("metadatas") or [{}] * len(docs)
+                if not ids:
+                    continue
+                indexed: list[tuple[int, str, str, dict[str, Any]]] = []
+                for pos, (cid, txt, meta) in enumerate(
+                    zip(ids, docs, metas, strict=False)
+                ):
+                    m = meta or {}
+                    ci = m.get("chunk_index", pos)
+                    try:
+                        ci_int = int(ci)
+                    except (TypeError, ValueError):
+                        ci_int = pos
+                    indexed.append((ci_int, str(cid), str(txt or ""), dict(m)))
+                indexed.sort(key=lambda x: x[0])
+                total = len(indexed)
+                for ci_int, cid, txt, m in indexed:
+                    if ci_int == chunk_index:
+                        return (cid, txt, m, total)
+                if 0 <= chunk_index < total:
+                    _, cid, txt, m = indexed[chunk_index]
+                    return (cid, txt, m, total)
+                return (None, "", {}, total)
+        return (None, "", {}, 0)
+
+    def detect_index_backend_mismatch(
+        self,
+        workspace: str = DEFAULT_WORKSPACE,
+        *,
+        force_scan: bool = False,
+    ) -> tuple[bool, str | None]:
+        """Detect mixed or stale ``embedding_backend`` tags (O(1) cached unless ``force_scan=True``)."""
+        ws = normalize_workspace(workspace)
+        active = self.local_embedding_backend
+        with self._kb_lock:
+            distinct = (
+                None if force_scan else self._workspace_backends_cache.get(ws)
+            )
+            if distinct is None:
+                local_col, _, _ = self._get_workspace_collections(ws, create=False)
+                if local_col is None:
+                    distinct = frozenset()
+                else:
+                    try:
+                        res = local_col.get(include=["metadatas"])
+                        metas = res.get("metadatas") or []
+                        distinct = frozenset(
+                            (m.get("embedding_backend") or "legacy_untagged")
+                            if isinstance(m, dict)
+                            else "legacy_untagged"
+                            for m in metas
+                        )
+                    except Exception:
+                        distinct = frozenset()
+                self._workspace_backends_cache[ws] = distinct
+
+        if not distinct:
+            return (False, None)
+        if len(distinct) > 1 or any(b != active for b in distinct):
+            return (
+                True,
+                f"Vector-space mismatch in workspace '{ws}': indexed backends={sorted(distinct)} "
+                f"vs active='{active}'. Run `goldpan reindex --workspace {ws}`.",
+            )
+        return (False, None)
 
     @property
     def collection(self):
@@ -541,6 +881,7 @@ class ChromaManager:
         *,
         api_key: str | None = None,
         prefer_local: bool | None = None,
+        workspace: str = DEFAULT_WORKSPACE,
     ) -> str:
         """
         Splits Markdown/Vietnamese text into hierarchical breadcrumb chunks and indexes into
@@ -552,6 +893,7 @@ class ChromaManager:
             metadata=metadata,
             api_key=api_key,
             prefer_local=prefer_local,
+            workspace=workspace,
         )
         return mode
 
@@ -563,11 +905,13 @@ class ChromaManager:
         *,
         api_key: str | None = None,
         prefer_local: bool | None = None,
+        workspace: str = DEFAULT_WORKSPACE,
     ) -> tuple[str, int]:
         """
         Splits Markdown/Vietnamese text into hierarchical breadcrumb chunks and indexes into
-        ChromaDB + SQLite FTS5. Returns (embedding_mode, chunk_count).
+        ChromaDB + SQLite FTS5 within ``workspace``. Returns ``(embedding_mode, chunk_count)``.
         """
+        ws = normalize_workspace(workspace)
         if not text or not text.strip():
             return "none", 0
 
@@ -593,13 +937,14 @@ class ChromaManager:
         )
         if not chunk_items:
             with self._kb_lock:
-                self.delete_document(document_id)
+                self._delete_document_chunks_locked(document_id, workspace=ws)
             return "none", 0
 
         chunks = [item.text for item in chunk_items]
         ids = [f"{document_id}_chunk_{i}" for i in range(len(chunks))]
         base_meta = _sanitize_metadata(metadata, document_id)
         base_meta["detected_encoding"] = detected_enc
+        base_meta["workspace"] = ws
         for filter_key in ("loai_van_ban", "so_hieu"):
             if filter_key in base_meta and str(base_meta[filter_key]).strip():
                 base_meta[filter_key] = normalize_filter_value(
@@ -641,15 +986,22 @@ class ChromaManager:
                     for m in meta_with_mode
                 ]
                 with self._kb_lock:
-                    self.delete_document(document_id)
-                    self.gemini_collection.upsert(
+                    deleted_any, _ = self._delete_document_chunks_locked(
+                        document_id, workspace=ws
+                    )
+                    _, gemini_col, _ = self._get_workspace_collections(ws, create=True)
+                    gemini_col.upsert(
                         documents=chunks,
                         ids=ids,
                         metadatas=meta_with_mode,
                         embeddings=embeddings,
                     )
                     if self.fts_index is not None:
-                        self.fts_index.upsert_chunks(ids, chunks, fts_metas)
+                        self.fts_index.upsert_chunks(
+                            ids, chunks, fts_metas, workspace=ws
+                        )
+                    if deleted_any:
+                        self._workspace_backends_cache.pop(ws, None)
                 return "gemini_api", len(chunks)
             except Exception as e:
                 logger.warning(
@@ -657,8 +1009,14 @@ class ChromaManager:
                     e,
                 )
 
+        chunk_backend = self.local_embedding_backend
         meta_with_mode = [
-            {**m, "embedding_mode": "local_onnx"} for m in per_chunk_metas
+            {
+                **m,
+                "embedding_mode": "local_onnx",
+                "embedding_backend": chunk_backend,
+            }
+            for m in per_chunk_metas
         ]
         local_embeddings = self.local_ef(chunks)
         fts_metas = [
@@ -672,15 +1030,24 @@ class ChromaManager:
             for m in meta_with_mode
         ]
         with self._kb_lock:
-            self.delete_document(document_id)
-            self.local_collection.upsert(
+            deleted_any, _ = self._delete_document_chunks_locked(
+                document_id, workspace=ws
+            )
+            local_col, _, _ = self._get_workspace_collections(ws, create=True)
+            local_col.upsert(
                 documents=chunks,
                 ids=ids,
                 embeddings=local_embeddings,
                 metadatas=meta_with_mode,
             )
             if self.fts_index is not None:
-                self.fts_index.upsert_chunks(ids, chunks, fts_metas)
+                self.fts_index.upsert_chunks(ids, chunks, fts_metas, workspace=ws)
+            if deleted_any:
+                self._workspace_backends_cache.pop(ws, None)
+            elif ws in self._workspace_backends_cache:
+                self._workspace_backends_cache[ws] = (
+                    self._workspace_backends_cache[ws] | {chunk_backend}
+                )
         return "local_onnx", len(chunks)
 
     def add_document(
@@ -688,8 +1055,11 @@ class ChromaManager:
         text: str,
         source_name: str,
         extra_metadata: dict[str, Any] | None = None,
+        *,
+        workspace: str = DEFAULT_WORKSPACE,
     ) -> int:
         """Add a document and return the number of chunks indexed."""
+        ws = normalize_workspace(workspace)
         if not text or not text.strip():
             return 0
 
@@ -697,14 +1067,17 @@ class ChromaManager:
             raw_chunks = self.chunk_markdown(text)
             ids: list[str] = []
             metadatas: list[dict[str, Any]] = []
+            chunk_backend = self.local_embedding_backend
             for idx, chunk in enumerate(raw_chunks):
                 content_hash = hashlib.md5(
-                    f"{source_name}_{idx}_{chunk}".encode()
+                    f"{ws}_{source_name}_{idx}_{chunk}".encode()
                 ).hexdigest()
                 meta: dict[str, Any] = {
                     "source": source_name,
                     "chunk_index": idx,
                     "title": source_name,
+                    "workspace": ws,
+                    "embedding_backend": chunk_backend,
                 }
                 if extra_metadata:
                     meta.update(extra_metadata)
@@ -712,12 +1085,17 @@ class ChromaManager:
                 metadatas.append(meta)
             embeddings = self.local_ef(raw_chunks)
             with self._kb_lock:
-                self.local_collection.upsert(
+                local_col, _, _ = self._get_workspace_collections(ws, create=True)
+                local_col.upsert(
                     ids=ids,
                     documents=raw_chunks,
                     embeddings=embeddings,
                     metadatas=metadatas,
                 )
+                if ws in self._workspace_backends_cache:
+                    self._workspace_backends_cache[ws] = (
+                        self._workspace_backends_cache[ws] | {chunk_backend}
+                    )
             return len(ids)
 
         meta_in = {
@@ -729,7 +1107,7 @@ class ChromaManager:
             meta_in.update(extra_metadata)
         doc_id = compute_document_id(text, source_name)
         _, chunk_count = self.ingest_document_with_count(
-            document_id=doc_id, text=text, metadata=meta_in
+            document_id=doc_id, text=text, metadata=meta_in, workspace=ws
         )
         return chunk_count
 
@@ -784,39 +1162,88 @@ class ChromaManager:
         *,
         api_key: str | None = None,
         filters: dict[str, str] | None = None,
+        workspace: str = DEFAULT_WORKSPACE,
+        rerank: bool = False,
+        rerank_top_n: int = 20,
     ) -> list[dict]:
-        """
-        Searches across active Local E5 ONNX (384d), Gemini (768d), and persistent SQLite FTS5
-        lexical index, fusing rankings via Reciprocal Rank Fusion (RRF, k=60).
-        """
+        """Hybrid E5 + Gemini + SQLite FTS5 RRF search with optional Stage-2 cross-encoder reranking."""
+        hits, _diag = self.search_with_diagnostics(
+            query,
+            n_results=n_results,
+            api_key=api_key,
+            filters=filters,
+            workspace=workspace,
+            rerank=rerank,
+            rerank_top_n=rerank_top_n,
+        )
+        return hits
+
+    def search_with_diagnostics(
+        self,
+        query: str,
+        n_results: int = 3,
+        *,
+        api_key: str | None = None,
+        filters: dict[str, str] | None = None,
+        workspace: str = DEFAULT_WORKSPACE,
+        rerank: bool = False,
+        rerank_top_n: int = 20,
+    ) -> tuple[list[dict], dict[str, Any]]:
+        """Execute Stage-1 Hybrid RRF + optional Stage-2 Reranker and return ``(hits, diagnostics)``."""
+        ws = normalize_workspace(workspace)
+        eff_top_n = max(n_results, min(50, int(rerank_top_n)))
+        sel = self.local_provider_selection
+        mismatch, mismatch_warn = self.detect_index_backend_mismatch(
+            ws, force_scan=False
+        )
+        counts = self.get_collection_counts(ws)
+        diagnostics: dict[str, Any] = {
+            "workspace": ws,
+            "embedding_backend": self.local_embedding_backend,
+            "embedding_provider": getattr(sel, "active_provider", "CPUExecutionProvider"),
+            "embedding_variant": getattr(self.local_ef, "loaded_variant", None),
+            "reranker_requested": bool(rerank),
+            "reranker_applied": False,
+            "reranker_backend": "not_requested" if not rerank else "unavailable",
+            "reranker_model": None,
+            "reranker_warning": None,
+            "index_backend_mismatch": mismatch,
+            "index_backend_mismatch_warning": mismatch_warn,
+            "collection_counts": counts,
+        }
+
         if not query or not query.strip():
-            return []
+            return [], diagnostics
 
         effective_api_key = (
             self.api_key if api_key is None else (api_key.strip() or None)
         )
         norm_query, _ = normalize_vietnamese_text(query.strip())
         norm_filters = _normalize_search_filters(filters)
-        pool_size = max(n_results * 4, 12)
+        pool_size = (
+            max(n_results * 4, eff_top_n, 20) if rerank else max(n_results * 4, 12)
+        )
 
         candidates_by_id: dict[str, dict] = {}
         local_rank_order: list[str] = []
         gemini_rank_order: list[str] = []
         fts_rank_order: list[str] = []
 
-        # 1. Query Local ONNX collection (384d) using `query: ` prefix via embed_query (outside _kb_lock)
+        # 1. Query Local ONNX collection (384d) using `query: ` prefix (embed strictly outside _kb_lock)
         try:
-            with self._kb_lock:
-                local_count = self.local_collection.count()
-            if local_count > 0:
+            if counts["local_chunks"] > 0:
                 q_vec = self.local_ef.embed_query(norm_query)
                 with self._kb_lock:
-                    ids, docs, metas, dists = _query_filtered_collection(
-                        self.local_collection,
-                        q_vec=q_vec,
-                        pool_size=pool_size,
-                        norm_filters=norm_filters,
-                    )
+                    local_col, _, _ = self._get_workspace_collections(ws, create=False)
+                    if local_col is not None:
+                        ids, docs, metas, dists = _query_filtered_collection(
+                            local_col,
+                            q_vec=q_vec,
+                            pool_size=pool_size,
+                            norm_filters=norm_filters,
+                        )
+                    else:
+                        ids, docs, metas, dists = [], [], [], []
                 for cid, doc, meta, dist in zip(ids, docs, metas, dists, strict=False):
                     m = meta or {}
                     key = f"local::{cid}"
@@ -841,24 +1268,28 @@ class ChromaManager:
         except Exception as e:
             logger.warning("[ChromaManager] Local collection search warning: %s", e)
 
-        # 2. Query Gemini Cloud collection (768d MRL) if API key is configured (embedding outside _kb_lock)
+        # 2. Query Gemini Cloud collection (768d MRL) if API key configured (embed outside _kb_lock)
         if effective_api_key:
             try:
-                with self._kb_lock:
-                    gemini_count = self.gemini_collection.count()
-                if gemini_count > 0:
+                if counts["gemini_chunks"] > 0:
                     q_emb = self._get_gemini_embeddings(
                         [norm_query],
                         output_dimensionality=GEMINI_EMBEDDING_DIM,
                         api_key=effective_api_key,
                     )
                     with self._kb_lock:
-                        ids, docs, metas, dists = _query_filtered_collection(
-                            self.gemini_collection,
-                            q_vec=q_emb[0],
-                            pool_size=pool_size,
-                            norm_filters=norm_filters,
+                        _, gemini_col, _ = self._get_workspace_collections(
+                            ws, create=False
                         )
+                        if gemini_col is not None:
+                            ids, docs, metas, dists = _query_filtered_collection(
+                                gemini_col,
+                                q_vec=q_emb[0],
+                                pool_size=pool_size,
+                                norm_filters=norm_filters,
+                            )
+                        else:
+                            ids, docs, metas, dists = [], [], [], []
                     for cid, doc, meta, dist in zip(
                         ids, docs, metas, dists, strict=False
                     ):
@@ -883,11 +1314,9 @@ class ChromaManager:
                             "metadata": m,
                         }
             except Exception as e:
-                logger.warning(
-                    "[ChromaManager] Cloud collection search warning: %s", e
-                )
+                logger.warning("[ChromaManager] Cloud collection search warning: %s", e)
 
-        # 3. Query Persistent SQLite FTS5 Lexical Index (if v3 enabled)
+        # 3. Query Persistent SQLite FTS5 Lexical Index scoped to workspace
         if self.fts_index is not None:
             try:
                 with self._kb_lock:
@@ -895,6 +1324,7 @@ class ChromaManager:
                         norm_query,
                         limit=pool_size,
                         filters=norm_filters or None,
+                        workspace=ws,
                     )
                 for hit in fts_hits:
                     cid = hit["id"]
@@ -928,12 +1358,24 @@ class ChromaManager:
                 logger.warning("[ChromaManager] SQLite FTS5 search warning: %s", e)
 
         if not candidates_by_id:
-            return []
+            return [], diagnostics
 
-        # 4. Also compute in-pool multilingual BM25 ranking (covers Gemini chunks or legacy mode)
-        lexical_rank_order = fts_rank_order or self._compute_bm25_lexical_ranks(
-            norm_query, candidates_by_id
-        )
+        # 4. Exact FTS5 + remaining-pool diacritic-aware BM25 lexical merge.
+        if fts_rank_order:
+            fts_set = set(fts_rank_order)
+            remaining_pool = {
+                k: v for k, v in candidates_by_id.items() if k not in fts_set
+            }
+            extra_ranks = (
+                self._compute_bm25_lexical_ranks(norm_query, remaining_pool)
+                if remaining_pool
+                else []
+            )
+            lexical_rank_order = list(dict.fromkeys([*fts_rank_order, *extra_ranks]))
+        else:
+            lexical_rank_order = self._compute_bm25_lexical_ranks(
+                norm_query, candidates_by_id
+            )
 
         # 5. Fuse rankings via Reciprocal Rank Fusion (RRF, k=60)
         rrf_scores: dict[str, float] = {cid: 0.0 for cid in candidates_by_id}
@@ -954,8 +1396,9 @@ class ChromaManager:
             reverse=True,
         )
 
-        results: list[dict] = []
+        deduped: list[dict] = []
         seen_texts: set[str] = set()
+        limit_stage1 = eff_top_n if rerank else n_results
         for cid in ranked_ids:
             item = dict(candidates_by_id[cid])
             norm_t = item["text"].strip()
@@ -964,30 +1407,89 @@ class ChromaManager:
             seen_texts.add(norm_t)
             item["rrf_score"] = round(rrf_scores[cid], 5)
             item["id"] = item.pop("chunk_id", cid)
-            results.append(item)
-            if len(results) >= n_results:
+            deduped.append(item)
+            if len(deduped) >= limit_stage1:
                 break
 
-        return results
+        # 6. Optional Stage-2 Cross-Encoder Reranker (strictly outside _kb_lock)
+        if rerank and deduped:
+            rr = self.reranker
+            if rr.ensure_loaded():
+                passages = [
+                    f"{it['breadcrumb']}\n{it['text']}" if it.get("breadcrumb") else it["text"]
+                    for it in deduped
+                ]
+                try:
+                    rr_scores = rr.score_pairs(norm_query, passages)
+                    for it, sc in zip(deduped, rr_scores, strict=False):
+                        it["rerank_score"] = round(float(sc), 5)
+                    deduped.sort(
+                        key=lambda it: (
+                            it.get("rerank_score", 0.0),
+                            it.get("rrf_score", 0.0),
+                            -it.get("distance", 1.0),
+                        ),
+                        reverse=True,
+                    )
+                    diagnostics["reranker_applied"] = True
+                    diagnostics["reranker_backend"] = rr.reranker_backend
+                    diagnostics["reranker_model"] = rr.loaded_model_id
+                except Exception as exc:
+                    diagnostics["reranker_applied"] = False
+                    diagnostics["reranker_backend"] = "unavailable"
+                    diagnostics["reranker_model"] = rr.model_id
+                    diagnostics["reranker_warning"] = (
+                        f"Stage-2 reranking failed ({exc}); returned Stage-1 RRF results."
+                    )
+            else:
+                diagnostics["reranker_applied"] = False
+                diagnostics["reranker_backend"] = getattr(
+                    rr, "reranker_backend", "not_installed"
+                )
+                diagnostics["reranker_model"] = getattr(rr, "model_id", None)
+                diagnostics["reranker_warning"] = (
+                    f"Stage-2 reranker unavailable ({getattr(rr, 'status_reason', 'not_installed')}); "
+                    "returned Stage-1 RRF results."
+                )
 
-    def search(self, query: str, n_results: int = 3) -> list[str]:
+        return deduped[:n_results], diagnostics
+
+    def search(
+        self,
+        query: str,
+        n_results: int = 3,
+        *,
+        workspace: str = DEFAULT_WORKSPACE,
+        rerank: bool = False,
+    ) -> list[str]:
         """Backward-compatible search returning top chunk strings."""
-        hits = self.search_with_citations(query, n_results=n_results)
+        hits = self.search_with_citations(
+            query, n_results=n_results, workspace=workspace, rerank=rerank
+        )
         return [h["text"] for h in hits]
 
-    def query(self, query_text: str, n_results: int = 5) -> list[dict[str, Any]]:
-        """Perform pure dense vector search."""
+    def query(
+        self,
+        query_text: str,
+        n_results: int = 5,
+        *,
+        workspace: str = DEFAULT_WORKSPACE,
+    ) -> list[dict[str, Any]]:
+        """Perform pure dense vector search scoped to ``workspace``."""
+        ws = normalize_workspace(workspace)
         with self._kb_lock:
-            total_docs = self.local_collection.count()
+            local_col, _, _ = self._get_workspace_collections(ws, create=False)
+            total_docs = local_col.count() if local_col is not None else 0
         if total_docs == 0:
             return []
 
         actual_n = min(n_results, total_docs)
         q_emb = self.local_ef.embed_query(query_text)
         with self._kb_lock:
-            res = self.local_collection.query(
-                query_embeddings=[q_emb], n_results=actual_n
-            )
+            local_col, _, _ = self._get_workspace_collections(ws, create=False)
+            if local_col is None:
+                return []
+            res = local_col.query(query_embeddings=[q_emb], n_results=actual_n)
         formatted: list[dict[str, Any]] = []
         if res and res.get("documents") and res["documents"][0]:
             docs = res["documents"][0]
@@ -1006,16 +1508,26 @@ class ChromaManager:
         return formatted
 
     def query_hybrid(
-        self, query_text: str, n_results: int = 5, rrf_k: int = 60
+        self,
+        query_text: str,
+        n_results: int = 5,
+        rrf_k: int = 60,
+        *,
+        workspace: str = DEFAULT_WORKSPACE,
+        rerank: bool = False,
     ) -> list[dict[str, Any]]:
-        """Perform Hybrid Search (Dense Vector + SQLite FTS5 / BM25) with Reciprocal Rank Fusion."""
+        """Perform Hybrid Search (Dense Vector + SQLite FTS5 / BM25) with RRF scoped to ``workspace``."""
+        ws = normalize_workspace(workspace)
         if self.embedding_model == "all-MiniLM-L6-v2":
-            # Legacy v2 baseline hybrid search (surface BM25Okapi + MiniLM without folding/VNI/E5)
-            total_docs = self.local_collection.count()
+            with self._kb_lock:
+                local_col, _, _ = self._get_workspace_collections(ws, create=False)
+                total_docs = local_col.count() if local_col is not None else 0
             if total_docs == 0:
                 return []
             pool_size = min(max(n_results * 3, 15), total_docs)
-            dense_results = self.query(query_text=query_text, n_results=pool_size)
+            dense_results = self.query(
+                query_text=query_text, n_results=pool_size, workspace=ws
+            )
 
             doc_lookup: dict[str, dict[str, Any]] = {}
             dense_ranks: dict[str, int] = {}
@@ -1033,7 +1545,12 @@ class ChromaManager:
                 }
 
             with self._kb_lock:
-                all_data = self.local_collection.get(include=["documents", "metadatas"])
+                local_col, _, _ = self._get_workspace_collections(ws, create=False)
+                all_data = (
+                    local_col.get(include=["documents", "metadatas"])
+                    if local_col is not None
+                    else {}
+                )
             all_ids: list[str] = all_data.get("ids") or []
             all_docs: list[str] = all_data.get("documents") or []
             all_metas: list[dict[str, Any]] = all_data.get("metadatas") or [{}] * len(
@@ -1098,7 +1615,9 @@ class ChromaManager:
                 out.append(info)
             return out
 
-        hits = self.search_with_citations(query=query_text, n_results=n_results)
+        hits = self.search_with_citations(
+            query=query_text, n_results=n_results, workspace=ws, rerank=rerank
+        )
         return [
             {
                 "id": h.get("id", ""),
@@ -1108,20 +1627,18 @@ class ChromaManager:
                 "distance": h.get("distance", 0.5),
                 "bm25_score": h.get("bm25_score", 0.0),
                 "rrf_score": h.get("rrf_score", 0.0),
+                "rerank_score": h.get("rerank_score"),
             }
             for h in hits
         ]
 
-    def get_all_documents(self) -> list[dict]:
-        """Lists all unique documents across Local ONNX and Gemini collections with chunk counts."""
+    def get_all_documents(self, *, workspace: str = DEFAULT_WORKSPACE) -> list[dict]:
+        """Lists all unique documents within ``workspace`` with chunk counts."""
+        ws = normalize_workspace(workspace)
         docs: dict[str, dict] = {}
         seen_chunk_ids: dict[str, set[str]] = {}
         with self._kb_lock:
-            for col in (
-                self.local_collection,
-                self.gemini_collection,
-                self.legacy_collection,
-            ):
+            for col in self._get_workspace_collections(ws, create=False):
                 if col is None:
                     continue
                 col_name = str(getattr(col, "name", id(col)))
@@ -1138,6 +1655,7 @@ class ChromaManager:
                             if doc_id not in docs:
                                 entry: dict[str, Any] = {
                                     "id": doc_id,
+                                    "workspace": ws,
                                     "title": meta.get("title", "Unknown Document"),
                                     "source": meta.get("source_url")
                                     or meta.get("file_path")
@@ -1149,22 +1667,24 @@ class ChromaManager:
                                     "physical_file": meta.get("physical_file"),
                                     "chunk_count": 0,
                                 }
-                                if meta.get("loai_van_ban"):
-                                    entry["loai_van_ban"] = meta["loai_van_ban"]
-                                if meta.get("so_hieu"):
-                                    entry["so_hieu"] = meta["so_hieu"]
+                                for extra_k in (
+                                    "loai_van_ban",
+                                    "so_hieu",
+                                    "file_path",
+                                    "relative_path",
+                                    "source_url",
+                                    "firewall_risk_score",
+                                ):
+                                    if meta.get(extra_k) is not None:
+                                        entry[extra_k] = meta[extra_k]
                                 docs[doc_id] = entry
                             else:
-                                if (
-                                    "loai_van_ban" not in docs[doc_id]
-                                    and meta.get("loai_van_ban")
-                                ):
-                                    docs[doc_id]["loai_van_ban"] = meta["loai_van_ban"]
-                                if (
-                                    "so_hieu" not in docs[doc_id]
-                                    and meta.get("so_hieu")
-                                ):
-                                    docs[doc_id]["so_hieu"] = meta["so_hieu"]
+                                for extra_k in ("loai_van_ban", "so_hieu", "physical_file"):
+                                    if (
+                                        extra_k not in docs[doc_id]
+                                        or docs[doc_id][extra_k] is None
+                                    ) and meta.get(extra_k):
+                                        docs[doc_id][extra_k] = meta[extra_k]
                 except Exception:
                     continue
         for doc_id, entry in docs.items():
@@ -1174,178 +1694,418 @@ class ChromaManager:
             key=lambda d: (str(d.get("title", "")).lower(), str(d.get("id", ""))),
         )
 
-    def delete_document(self, document_id: str) -> None:
-        """Deletes a document by ID across all Chroma collections and persistent SQLite FTS5."""
+    def _delete_document_chunks_locked(
+        self, document_id: str, workspace: str = DEFAULT_WORKSPACE
+    ) -> tuple[bool, list[str]]:
+        """Delete document chunks in Chroma + FTS5 WITHOUT touching ``kb_sync_manifest``."""
+        ws = normalize_workspace(workspace)
         collected_chunk_ids: list[str] = []
+        physical_files: list[str] = []
+        deleted_any = False
+        for col in self._get_workspace_collections(ws, create=False):
+            if col is None:
+                continue
+            try:
+                existing = col.get(
+                    where={"document_id": document_id},
+                    include=["metadatas"],
+                )
+                target_ids = existing.get("ids") if existing else None
+                if target_ids:
+                    deleted_any = True
+                    collected_chunk_ids.extend(target_ids)
+                    for m in existing.get("metadatas") or []:
+                        pf = (m or {}).get("physical_file") if isinstance(m, dict) else None
+                        if pf and str(pf) not in physical_files:
+                            physical_files.append(str(pf))
+                    col.delete(ids=target_ids)
+            except Exception:
+                continue
+        if self.fts_index is not None:
+            with contextlib.suppress(Exception):
+                fts_del = self.fts_index.delete_chunks(
+                    chunk_ids=collected_chunk_ids,
+                    document_id=document_id,
+                    workspace=ws,
+                )
+                if fts_del > 0:
+                    deleted_any = True
+        if deleted_any:
+            self._workspace_backends_cache.pop(ws, None)
+        return deleted_any, physical_files
+
+    def delete_document(
+        self, document_id: str, *, workspace: str = DEFAULT_WORKSPACE
+    ) -> None:
+        """Deletes a document AND its sync manifest entries within ``workspace``."""
+        ws = normalize_workspace(workspace)
         with self._kb_lock:
-            for col in (
-                self.local_collection,
-                self.gemini_collection,
-                self.legacy_collection,
-            ):
-                if col is None:
-                    continue
-                try:
-                    existing = col.get(where={"document_id": document_id})
-                    target_ids = existing.get("ids") if existing else None
-                    if target_ids:
-                        collected_chunk_ids.extend(target_ids)
-                        col.delete(ids=target_ids)
-                except Exception:
-                    continue
+            self._delete_document_chunks_locked(document_id, workspace=ws)
             if self.fts_index is not None:
                 with contextlib.suppress(Exception):
-                    self.fts_index.delete_chunks(
-                        chunk_ids=collected_chunk_ids, document_id=document_id
-                    )
+                    self.fts_index.delete_sync_entries_by_doc_id(ws, document_id)
 
-    def reindex_from_kb_dir(self, kb_dir: str | Path | None = None) -> dict[str, Any]:
-        """Re-index all `.md` files in `KB/` or `kb_data/` into v3 E5 + SQLite FTS5."""
-        default_kb = resolve_default_kb_dir(kb_dir)
-        candidate_dirs = (
-            [default_kb] if kb_dir else [default_kb, default_kb.parent / "kb_data"]
+    def delete_document_if_unreferenced(
+        self,
+        document_id: str,
+        *,
+        workspace: str = DEFAULT_WORKSPACE,
+        exclude_sync_root_hash: str | None = None,
+        exclude_rel_key: str | None = None,
+    ) -> tuple[bool, list[str]]:
+        """Atomically check manifest refcount and delete chunks only when unreferenced."""
+        ws = normalize_workspace(workspace)
+        with self._kb_lock:
+            if self.fts_index is not None:
+                refs = self.fts_index.count_sync_references(
+                    ws,
+                    document_id,
+                    exclude_sync_root_hash=exclude_sync_root_hash,
+                    exclude_rel_key=exclude_rel_key,
+                )
+                if refs > 0:
+                    return False, []
+            return self._delete_document_chunks_locked(document_id, workspace=ws)
+
+    def reindex_from_kb_dir(
+        self,
+        kb_dir: str | Path | None = None,
+        *,
+        workspace: str = DEFAULT_WORKSPACE,
+    ) -> dict[str, Any]:
+        """Re-index `.md` files preserving document IDs and reconciling ``kb_sync_manifest``."""
+        ws = normalize_workspace(workspace)
+        base_kb = resolve_default_kb_dir(kb_dir)
+        ws_kb = resolve_workspace_kb_dir(base_kb, ws)
+        if ws == DEFAULT_WORKSPACE:
+            candidate_dirs = [ws_kb] if kb_dir else [ws_kb, base_kb.parent / "kb_data"]
+        else:
+            candidate_dirs = [ws_kb]
+
+        # 1. Pre-clear snapshot of document metadata + sync manifest keyed by normalized physical_file.
+        snap_by_phys: dict[str, dict[str, Any]] = {}
+        manifest_rows = (
+            self.fts_index.list_sync_manifest(ws) if self.fts_index is not None else []
         )
+        manifest_by_doc: dict[str, list[dict[str, Any]]] = {}
+        for row in manifest_rows:
+            doc_id = str(row["document_id"])
+            manifest_by_doc.setdefault(doc_id, []).append(row)
+            pf = row.get("physical_file")
+            if pf:
+                snap_by_phys[_norm_real_path(pf)] = {
+                    "document_id": doc_id,
+                    "source": row.get("rel_posix") or row.get("sync_root_path"),
+                    "physical_file": str(pf),
+                }
 
-        self.clear()
+        for doc in self.get_all_documents(workspace=ws):
+            pf = doc.get("physical_file")
+            if pf:
+                npf = _norm_real_path(pf)
+                existing = snap_by_phys.get(npf, {})
+                merged = {
+                    **existing,
+                    "document_id": str(doc["id"]),
+                    "title": doc.get("title"),
+                    "source": doc.get("source") or existing.get("source"),
+                    "file_path": doc.get("file_path"),
+                    "relative_path": doc.get("relative_path"),
+                    "source_url": doc.get("source_url"),
+                    "physical_file": str(pf),
+                }
+                if doc.get("loai_van_ban"):
+                    merged["loai_van_ban"] = doc["loai_van_ban"]
+                if doc.get("so_hieu"):
+                    merged["so_hieu"] = doc["so_hieu"]
+                snap_by_phys[npf] = merged
+
+        # 2. Clear vectors + FTS5 ONLY (keep kb_sync_manifest for reconciliation).
+        self.clear(workspace=ws, clear_manifest=False)
+
         files_indexed = 0
         chunks_indexed = 0
+        reindexed_modes: dict[str, str] = {}
+        reindexed_counts: dict[str, int] = {}
 
         for folder in candidate_dirs:
             if not folder.exists():
                 continue
             for md_file in sorted(folder.glob("*.md")):
                 content = md_file.read_text(encoding="utf-8", errors="ignore")
-                body = re.sub(
-                    r"^---\n.*?\n---\n*", "", content, flags=re.DOTALL
-                ).strip()
-                if body:
-                    added = self.add_document(text=body, source_name=md_file.name)
-                    files_indexed += 1
-                    chunks_indexed += added
+                fm, body = _parse_and_strip_frontmatter(content)
+                if not body:
+                    continue
+
+                npf = _norm_real_path(md_file)
+                snap = snap_by_phys.get(npf)
+                if snap and snap.get("document_id"):
+                    preserved_doc_id = str(snap["document_id"])
+                    preserved_meta: dict[str, Any] = {
+                        k: v
+                        for k, v in snap.items()
+                        if k != "document_id" and v is not None
+                    }
+                    preserved_meta.setdefault("title", md_file.name)
+                    preserved_meta.setdefault("source", md_file.name)
+                    preserved_meta["physical_file"] = str(md_file)
+                elif fm.get("goldpan_document_id"):
+                    preserved_doc_id = fm["goldpan_document_id"]
+                    preserved_meta = {
+                        "title": fm.get("title", md_file.name),
+                        "source": fm.get("goldpan_source", md_file.name),
+                        "file_path": fm.get("goldpan_source", str(md_file)),
+                        "physical_file": str(md_file),
+                    }
+                else:
+                    preserved_doc_id = compute_document_id(body, md_file.name)
+                    preserved_meta = {
+                        "title": md_file.name,
+                        "file_path": md_file.name,
+                        "source": md_file.name,
+                        "physical_file": str(md_file),
+                    }
+
+                actual_mode, added = self.ingest_document_with_count(
+                    document_id=preserved_doc_id,
+                    text=body,
+                    metadata=preserved_meta,
+                    workspace=ws,
+                )
+                files_indexed += 1
+                chunks_indexed += added
+                reindexed_modes[preserved_doc_id] = actual_mode
+                reindexed_counts[preserved_doc_id] = added
+
+        # 3. Reconcile kb_sync_manifest against actual_mode & surviving doc_ids.
+        if self.fts_index is not None:
+            from datetime import datetime, timezone
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            updated_entries: list[tuple[str, str, str, str, int]] = []
+            emb_backend = self.local_embedding_backend
+            for doc_id, actual_mode in reindexed_modes.items():
+                actual_target = (
+                    "gemini_api"
+                    if actual_mode == "gemini_api"
+                    else f"local_onnx:{emb_backend}"
+                )
+                for row in manifest_by_doc.get(doc_id, []):
+                    sync_opts = str(row.get("sync_options") or "")
+                    new_hash = hashlib.sha256(
+                        f"{sync_opts}|{actual_target}".encode()
+                    ).hexdigest()[:16]
+                    updated_entries.append(
+                        (
+                            str(row["sync_root_hash"]),
+                            str(row["rel_key"]),
+                            new_hash,
+                            now_iso,
+                            int(reindexed_counts.get(doc_id, 0)),
+                        )
+                    )
+            with self._kb_lock:
+                self.fts_index.reconcile_sync_manifest(
+                    ws, updated_entries, set(reindexed_modes.keys())
+                )
 
         return {
-            "collection": self.collection_name,
+            "workspace": ws,
+            "collection": (
+                self.collection_name
+                if ws == DEFAULT_WORKSPACE
+                else workspace_collection_names(ws)[0]
+            ),
             "embedding_model": self.embedding_model,
+            "embedding_backend": self.local_embedding_backend,
             "files_indexed": files_indexed,
-            "total_v3_chunks": self.count(),
-            "fts5_chunks": self.fts_index.count() if self.fts_index else 0,
+            "total_v3_chunks": self.count(workspace=ws),
+            "fts5_chunks": (
+                self.fts_index.count(workspace=ws) if self.fts_index else 0
+            ),
         }
 
-    def audit_kb(self) -> dict[str, Any]:
-        """Scan all chunks across present Knowledge Base collections using AgentContextFirewall(mode='audit')."""
+    def audit_kb(
+        self,
+        *,
+        workspace: str = DEFAULT_WORKSPACE,
+        all_workspaces: bool = False,
+    ) -> dict[str, Any]:
+        """Scan chunks with AgentContextFirewall(mode='audit') + authoritative backend mismatch check."""
+        target_workspaces = (
+            self.list_workspaces() if all_workspaces else [normalize_workspace(workspace)]
+        )
         firewall = AgentContextFirewall(mode="audit")
-        raw_collections: list[tuple[str, Any]] = [
-            (self.collection_name, self.local_collection),
-            (self.COLLECTION_GEMINI, self.gemini_collection),
-        ]
-        if self.legacy_collection is not None:
-            raw_legacy_name = getattr(self.legacy_collection, "name", None)
-            legacy_name = (
-                raw_legacy_name
-                if isinstance(raw_legacy_name, str) and raw_legacy_name
-                else "goldpan_kb"
-            )
-            raw_collections.append((legacy_name, self.legacy_collection))
-
-        seen_names: set[str] = set()
-        collections_to_scan: list[tuple[str, Any]] = []
-        for fallback_name, col in raw_collections:
-            if col is None:
-                continue
-            raw_name = getattr(col, "name", None)
-            col_name = (
-                raw_name if isinstance(raw_name, str) and raw_name else fallback_name
-            )
-            if col_name in seen_names:
-                continue
-            seen_names.add(col_name)
-            collections_to_scan.append((col_name, col))
-
         collections_scanned: dict[str, int] = {}
         residual_unknowns: list[str] = []
         findings: list[dict[str, Any]] = []
         total_scanned = 0
+        total_attempted = 0
+        mismatch_found = False
 
-        for col_name, col in collections_to_scan:
-            try:
-                with self._kb_lock:
-                    data = col.get(include=["documents", "metadatas"])
-            except Exception as e:
-                logger.warning(
-                    "[ChromaManager] Failed to scan collection '%s' during audit: %s",
-                    col_name,
-                    e,
+        for ws in target_workspaces:
+            mm, mm_warn = self.detect_index_backend_mismatch(ws, force_scan=True)
+            if mm and mm_warn:
+                mismatch_found = True
+                residual_unknowns.append(mm_warn)
+
+            with self._kb_lock:
+                local_col, gemini_col, legacy_col = self._get_workspace_collections(
+                    ws, create=False
                 )
-                residual_unknowns.append(
-                    f"Failed to scan collection '{col_name}': {e}"
+            local_fallback_name = (
+                self.collection_name
+                if ws == DEFAULT_WORKSPACE
+                else workspace_collection_names(ws)[0]
+            )
+            gemini_fallback_name = (
+                self.COLLECTION_GEMINI
+                if ws == DEFAULT_WORKSPACE
+                else workspace_collection_names(ws)[1]
+            )
+            raw_collections: list[tuple[str, Any]] = [
+                (local_fallback_name, local_col),
+                (gemini_fallback_name, gemini_col),
+            ]
+            if legacy_col is not None:
+                raw_legacy_name = getattr(legacy_col, "name", None)
+                legacy_name = (
+                    raw_legacy_name
+                    if isinstance(raw_legacy_name, str) and raw_legacy_name
+                    else "goldpan_kb"
                 )
-                continue
+                raw_collections.append((legacy_name, legacy_col))
 
-            ids = data.get("ids") or []
-            docs = data.get("documents") or []
-            metas = data.get("metadatas") or [{}] * len(docs)
-            collections_scanned[col_name] = len(ids)
-            total_scanned += len(ids)
-
-            for cid, doc_text, meta in zip(ids, docs, metas, strict=False):
-                _, report = firewall.process_text(doc_text or "")
-                if report.is_suspicious:
-                    findings.append(
-                        {
-                            "collection": col_name,
-                            "chunk_id": cid,
-                            "source": (meta or {}).get("source_url")
-                            or (meta or {}).get("file_path")
-                            or (meta or {}).get("source")
-                            or "unknown",
-                            "risk_score": report.risk_score,
-                            "signals": report.signals,
-                        }
+            seen_names: set[str] = set()
+            for fallback_name, col in raw_collections:
+                if col is None:
+                    continue
+                raw_name = getattr(col, "name", None)
+                col_name = (
+                    raw_name if isinstance(raw_name, str) and raw_name else fallback_name
+                )
+                if col_name in seen_names:
+                    continue
+                seen_names.add(col_name)
+                total_attempted += 1
+                try:
+                    with self._kb_lock:
+                        data = col.get(include=["documents", "metadatas"])
+                except Exception as e:
+                    logger.warning(
+                        "[ChromaManager] Failed to scan collection '%s' during audit: %s",
+                        col_name,
+                        e,
                     )
+                    residual_unknowns.append(
+                        f"Failed to scan collection '{col_name}': {e}"
+                    )
+                    continue
 
+                ids = data.get("ids") or []
+                docs = data.get("documents") or []
+                metas = data.get("metadatas") or [{}] * len(docs)
+                collections_scanned[col_name] = len(ids)
+                total_scanned += len(ids)
+
+                for cid, doc_text, meta in zip(ids, docs, metas, strict=False):
+                    _, report = firewall.process_text(doc_text or "")
+                    if report.is_suspicious:
+                        findings.append(
+                            {
+                                "workspace": ws,
+                                "collection": col_name,
+                                "chunk_id": cid,
+                                "source": (meta or {}).get("source_url")
+                                or (meta or {}).get("file_path")
+                                or (meta or {}).get("source")
+                                or "unknown",
+                                "risk_score": report.risk_score,
+                                "signals": report.signals,
+                            }
+                        )
+
+        ws_label = "all" if all_workspaces else target_workspaces[0]
+        col_label = (
+            self.collection_name
+            if (not all_workspaces and target_workspaces[0] == DEFAULT_WORKSPACE)
+            else (
+                "all_workspaces"
+                if all_workspaces
+                else workspace_collection_names(target_workspaces[0])[0]
+            )
+        )
         return {
-            "collection": self.collection_name,
+            "workspace": ws_label,
+            "workspaces_scanned": target_workspaces,
+            "collection": col_label,
             "total_chunks_scanned": total_scanned,
             "suspicious_chunks_count": len(findings),
+            "index_backend_mismatch": mismatch_found,
             "status": "clean" if not findings else "suspicious_items_detected",
             "findings": findings,
             "collections_scanned": collections_scanned,
             "coverage": {
                 "completeness": "complete" if not residual_unknowns else "partial",
                 "collections_scanned_count": len(collections_scanned),
-                "collections_attempted_count": len(collections_to_scan),
+                "collections_attempted_count": total_attempted,
             },
             "residual_unknowns": residual_unknowns,
         }
 
-    def count(self) -> int:
+    def count(self, *, workspace: str = DEFAULT_WORKSPACE) -> int:
+        ws = normalize_workspace(workspace)
         with self._kb_lock:
-            return self.local_collection.count()
+            local_col, _, _ = self._get_workspace_collections(ws, create=False)
+            return int(local_col.count()) if local_col is not None else 0
 
-    def clear(self) -> None:
+    def clear(
+        self,
+        *,
+        workspace: str = DEFAULT_WORKSPACE,
+        clear_manifest: bool = True,
+    ) -> None:
+        ws = normalize_workspace(workspace)
         with self._kb_lock:
-            self.client.delete_collection(self.collection_name)
-            if self.embedding_model == "all-MiniLM-L6-v2":
-                self.local_collection = self.client.get_or_create_collection(
-                    name=self.COLLECTION_V2_LEGACY,
-                    embedding_function=self.local_ef,
-                    metadata={
-                        "description": "GoldPan Legacy v2 Knowledge Base",
-                        "embedding_model": "all-MiniLM-L6-v2",
-                        "dimension": 384,
-                        "schema_version": "2.1",
-                    },
-                )
+            if ws == DEFAULT_WORKSPACE:
+                local_name = self.collection_name
+                gemini_name = self.COLLECTION_GEMINI
+            elif self.embedding_model == "all-MiniLM-L6-v2":
+                local_name = f"{self.COLLECTION_V2_LEGACY}__ws_{ws}"
+                _, gemini_name = workspace_collection_names(ws)
             else:
-                self.local_collection = self.client.get_or_create_collection(
-                    name=self.COLLECTION_V3,
-                    embedding_function=self.local_ef,
-                    metadata={
-                        "description": "GoldPan AI v3 Multilingual E5 Knowledge Base",
-                        "embedding_model": "intfloat/multilingual-e5-small",
-                        "dimension": 384,
-                        "schema_version": "3.0",
-                    },
-                )
-                if self.fts_index is not None:
-                    self.fts_index.clear()
+                local_name, gemini_name = workspace_collection_names(ws)
+
+            with contextlib.suppress(Exception):
+                self.client.delete_collection(local_name)
+            if ws != DEFAULT_WORKSPACE:
+                with contextlib.suppress(Exception):
+                    self.client.delete_collection(gemini_name)
+            else:
+                if self.embedding_model == "all-MiniLM-L6-v2":
+                    self.local_collection = self.client.get_or_create_collection(
+                        name=self.COLLECTION_V2_LEGACY,
+                        embedding_function=self.local_ef,
+                        metadata={
+                            "description": "GoldPan Legacy v2 Knowledge Base",
+                            "embedding_model": "all-MiniLM-L6-v2",
+                            "dimension": 384,
+                            "schema_version": "2.1",
+                        },
+                    )
+                else:
+                    self.local_collection = self.client.get_or_create_collection(
+                        name=self.COLLECTION_V3,
+                        embedding_function=self.local_ef,
+                        metadata={
+                            "description": "GoldPan AI v3 Multilingual E5 Knowledge Base",
+                            "embedding_model": "intfloat/multilingual-e5-small",
+                            "dimension": 384,
+                            "schema_version": "3.0",
+                        },
+                    )
+            if self.fts_index is not None:
+                self.fts_index.clear(workspace=ws)
+                if clear_manifest:
+                    self.fts_index.clear_sync_manifest(ws)
+            self._workspace_backends_cache.pop(ws, None)

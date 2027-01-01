@@ -105,6 +105,38 @@ def resolve_default_tasks_db(persist_dir: str | Path | None = None) -> Path:
     return resolve_default_chroma_dir(persist_dir) / "goldpan_tasks.db"
 
 
+def is_legacy_model_cache_env() -> bool:
+    """Return True when legacy GOLDPAN_MODEL_CACHE is set and GOLDPAN_MODELS_DIR is unset."""
+    env_models = os.environ.get("GOLDPAN_MODELS_DIR")
+    env_legacy = os.environ.get("GOLDPAN_MODEL_CACHE")
+    return not (env_models and env_models.strip()) and bool(
+        env_legacy and env_legacy.strip()
+    )
+
+
+def resolve_default_models_dir(models_dir: str | Path | None = None) -> Path:
+    """Resolve managed local ONNX model storage directory.
+
+    Precedence:
+    explicit arg > GOLDPAN_MODELS_DIR > legacy GOLDPAN_MODEL_CACHE >
+    GOLDPAN_DATA_DIR/models > <os_user_data_dir>/models.
+
+    Invariant: NEVER defaults inside a repository checkout or site-packages.
+    """
+    if models_dir is not None and str(models_dir).strip():
+        return Path(str(models_dir).strip())
+    env_models = os.environ.get("GOLDPAN_MODELS_DIR")
+    if env_models and env_models.strip():
+        return Path(env_models.strip())
+    env_legacy = os.environ.get("GOLDPAN_MODEL_CACHE")
+    if env_legacy and env_legacy.strip():
+        return Path(env_legacy.strip())
+    env_data_dir = os.environ.get("GOLDPAN_DATA_DIR")
+    if env_data_dir and env_data_dir.strip():
+        return Path(env_data_dir.strip()) / "models"
+    return _os_user_data_dir() / "models"
+
+
 def require_extra(package: str, extra: str, feature: str) -> NoReturn:
     """Raise an actionable RuntimeError instructing users how to install an optional extra."""
     raise RuntimeError(

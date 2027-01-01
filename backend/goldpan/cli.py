@@ -57,6 +57,9 @@ def extract_cmd(
     spotlight: bool = typer.Option(
         False, "--spotlight", help="Wrap output in <untrusted_document_content> tags."
     ),
+    workspace: str = typer.Option(
+        "default", "--workspace", "-w", help="Target KB workspace slug when --ingest is set."
+    ),
     as_json: bool = typer.Option(
         False,
         "--json",
@@ -78,6 +81,7 @@ def extract_cmd(
             "firewall_mode": firewall_mode,
             "enable_ocr": ocr,
             "spotlight": spotlight,
+            "workspace": workspace,
         },
     )
     payload = json.loads(res["content"][0]["text"])
@@ -153,6 +157,9 @@ def ingest_cmd(
         "--firewall-mode",
         help="Firewall mode: 'sanitize', 'audit', or 'strict'.",
     ),
+    workspace: str = typer.Option(
+        "default", "--workspace", "-w", help="Target KB workspace slug."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Extract and ingest a document or URL directly into the Dual-Mode Knowledge Base."""
@@ -168,6 +175,7 @@ def ingest_cmd(
             "max_chars": 500,
             "ingest_to_kb": True,
             "firewall_mode": firewall_mode,
+            "workspace": workspace,
         },
     )
     payload = json.loads(res["content"][0]["text"])
@@ -183,6 +191,88 @@ def ingest_cmd(
     console.print(f"  Physical Mirror: {ing.get('physical_file')}")
 
 
+@app.command("ingest-dir")
+def ingest_dir_cmd(
+    path: str = typer.Argument(
+        ..., help="Local directory path to walk and incrementally sync into the KB."
+    ),
+    workspace: str = typer.Option(
+        "default", "--workspace", "-w", help="Target KB workspace slug."
+    ),
+    incremental: bool = typer.Option(
+        True,
+        "--incremental/--no-incremental",
+        help="Skip unchanged files using SHA-256 + options hash manifest diffing.",
+    ),
+    prune: bool = typer.Option(
+        True,
+        "--prune/--no-prune",
+        help="Prune previously synced orphans deleted from disk (with safety guards).",
+    ),
+    include: list[str] | None = typer.Option(
+        None, "--include", "-i", help="Optional include glob patterns."
+    ),
+    exclude: list[str] | None = typer.Option(
+        None, "--exclude", "-e", help="Optional exclude glob patterns."
+    ),
+    enable_ocr: bool = typer.Option(
+        False, "--enable-ocr", help="Enable OCR for scanned PDFs and raster images."
+    ),
+    firewall_mode: str = typer.Option(
+        "sanitize",
+        "--firewall-mode",
+        help="Firewall mode: 'sanitize', 'audit', or 'strict'.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Incrementally sync a local directory into a GoldPan Knowledge Base workspace."""
+    from .mcp_server import GoldPanMCPServer
+
+    server = GoldPanMCPServer()
+    res = server.call_tool(
+        "goldpan_kb_ingest_dir",
+        {
+            "path": path,
+            "workspace": workspace,
+            "incremental": incremental,
+            "prune_orphans": prune,
+            "include": include,
+            "exclude": exclude,
+            "enable_ocr": enable_ocr,
+            "firewall_mode": firewall_mode,
+        },
+    )
+    if res.get("isError"):
+        typer.echo(res["content"][0]["text"], err=True)
+        raise typer.Exit(code=1)
+    payload = json.loads(res["content"][0]["text"])
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    console.print(
+        f"[bold green]✔ Synced workspace[/bold green] [cyan]{payload.get('workspace')}[/cyan]: "
+        f"added={payload.get('files_added', 0)}, updated={payload.get('files_updated', 0)}, "
+        f"unchanged={payload.get('files_unchanged', 0)}, pruned={payload.get('files_pruned', 0)}, "
+        f"chunks={payload.get('chunks_indexed', 0)}"
+    )
+
+
+@app.command("kb-workspaces")
+def kb_workspaces_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """List all discovered Knowledge Base workspaces."""
+    from .kb.chroma_manager import ChromaManager
+
+    kb = ChromaManager()
+    workspaces = kb.list_workspaces()
+    if as_json:
+        typer.echo(json.dumps({"workspaces": workspaces}, ensure_ascii=False, indent=2))
+        return
+    for ws in workspaces:
+        console.print(f"• [cyan]{ws}[/cyan]")
+
+
 @app.command("search")
 def search_cmd(
     query: str = typer.Argument(
@@ -194,6 +284,14 @@ def search_cmd(
     detail: str = typer.Option(
         "summary", "--detail", "-d", help="'summary' or 'complete'."
     ),
+    workspace: str = typer.Option(
+        "default", "--workspace", "-w", help="Target KB workspace slug."
+    ),
+    rerank: bool = typer.Option(
+        False,
+        "--rerank/--no-rerank",
+        help="Opt-in Stage-2 cross-encoder reranking.",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Search the local Knowledge Base using Hybrid RRF (Multilingual E5 ONNX + SQLite FTS5)."""
@@ -202,8 +300,17 @@ def search_cmd(
     server = GoldPanMCPServer()
     res = server.call_tool(
         "goldpan_kb_search",
-        {"query": query, "n_results": top_k, "detail": detail},
+        {
+            "query": query,
+            "n_results": top_k,
+            "detail": detail,
+            "workspace": workspace,
+            "rerank": rerank,
+        },
     )
+    if res.get("isError"):
+        typer.echo(res["content"][0]["text"], err=True)
+        raise typer.Exit(code=1)
     payload = json.loads(res["content"][0]["text"])
     if as_json:
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -215,19 +322,30 @@ def search_cmd(
         return
 
     for idx, h in enumerate(hits, 1):
-        title = f"[{idx}] {h['title']} ({h['source']}) · mode={h['embedding_mode']} · rrf={h.get('rrf_score', 0)}"
+        rr_part = (
+            f" · rerank={h['rerank_score']}"
+            if h.get("rerank_score") is not None
+            else ""
+        )
+        title = f"[{idx}] {h['title']} ({h['source']}) · mode={h['embedding_mode']} · rrf={h.get('rrf_score', 0)}{rr_part}"
         console.print(Panel(h["text"], title=title, border_style="yellow"))
 
 
 @app.command("kb-list")
 def kb_list_cmd(
+    workspace: str = typer.Option(
+        "default", "--workspace", "-w", help="Target KB workspace slug."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """List all documents currently indexed in the Knowledge Base."""
     from .mcp_server import GoldPanMCPServer
 
     server = GoldPanMCPServer()
-    res = server.call_tool("goldpan_kb_list", {})
+    res = server.call_tool("goldpan_kb_list", {"workspace": workspace})
+    if res.get("isError"):
+        typer.echo(res["content"][0]["text"], err=True)
+        raise typer.Exit(code=1)
     payload = json.loads(res["content"][0]["text"])
     if as_json:
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -235,7 +353,8 @@ def kb_list_cmd(
 
     docs = payload.get("documents", [])
     table = Table(
-        title=f"GoldPan Knowledge Base ({len(docs)} documents)", show_header=True
+        title=f"GoldPan Knowledge Base [{workspace}] ({len(docs)} documents)",
+        show_header=True,
     )
     table.add_column("Document ID", style="cyan")
     table.add_column("Title", style="bold white")
@@ -258,14 +377,22 @@ def kb_delete_cmd(
     document_id: str = typer.Argument(
         ..., help="Document UUID to delete from the Knowledge Base."
     ),
+    workspace: str = typer.Option(
+        "default", "--workspace", "-w", help="Target KB workspace slug."
+    ),
 ) -> None:
     """Delete a document from ChromaDB and remove its physical KB/*.md mirror."""
     from .mcp_server import GoldPanMCPServer
 
     server = GoldPanMCPServer()
-    server.call_tool("goldpan_kb_delete", {"document_id": document_id})
+    res = server.call_tool(
+        "goldpan_kb_delete", {"document_id": document_id, "workspace": workspace}
+    )
+    if res.get("isError"):
+        typer.echo(res["content"][0]["text"], err=True)
+        raise typer.Exit(code=1)
     console.print(
-        f"[bold green]✔ Deleted document[/bold green] [cyan]{document_id}[/cyan]"
+        f"[bold green]✔ Deleted document[/bold green] [cyan]{document_id}[/cyan] (workspace={workspace})"
     )
 
 
@@ -274,13 +401,16 @@ def reindex_cmd(
     kb_dir: str | None = typer.Option(
         None, "--kb-dir", help="Optional path to KB markdown directory."
     ),
+    workspace: str = typer.Option(
+        "default", "--workspace", "-w", help="Target KB workspace slug."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Migrate/re-index Markdown documents into the v3 Multilingual E5 + SQLite FTS5 Knowledge Base."""
     from .kb.chroma_manager import ChromaManager
 
     kb = ChromaManager()
-    summary = kb.reindex_from_kb_dir(kb_dir=kb_dir)
+    summary = kb.reindex_from_kb_dir(kb_dir=kb_dir, workspace=workspace)
     if as_json:
         typer.echo(json.dumps(summary, ensure_ascii=False, indent=2))
         return
@@ -292,13 +422,19 @@ def reindex_cmd(
 
 @app.command("audit")
 def audit_cmd(
+    workspace: str = typer.Option(
+        "default", "--workspace", "-w", help="Target KB workspace slug."
+    ),
+    all_workspaces: bool = typer.Option(
+        False, "--all-workspaces", help="Audit every known workspace."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Audit all chunks currently in the Knowledge Base for prompt injection signatures."""
     from .kb.chroma_manager import ChromaManager
 
     kb = ChromaManager()
-    report = kb.audit_kb()
+    report = kb.audit_kb(workspace=workspace, all_workspaces=all_workspaces)
     if as_json:
         typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
         return
@@ -449,11 +585,11 @@ def doctor_cmd(
     device: str | None = typer.Option(
         None,
         "--device",
-        help="Override device selection ('auto', 'cpu', 'directml', 'cuda').",
+        help="Override device selection ('auto', 'cpu', 'directml', 'coreml', 'openvino', 'cuda').",
     ),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
-    """Run hardware, ONNX Runtime Execution Provider, SQLite FTS5, and v2->v3 collection diagnostics."""
+    """Run hardware, ONNX Runtime Execution Provider, Model Hub, SQLite FTS5, and workspace diagnostics."""
     from .kb.onnx_embedder import collect_doctor_diagnostics
 
     diag = collect_doctor_diagnostics(device_override=device)
@@ -469,7 +605,7 @@ def doctor_cmd(
     table.add_row("Operating System", str(diag["os"]))
     table.add_row(
         "Python / ONNX Runtime",
-        f"Python {diag['python_version']} | ORT {diag['onnxruntime_version']}",
+        f"Python {diag['python_version']} | ORT {diag['onnxruntime_version']} | tokenizers={diag.get('tokenizers_installed')}",
     )
     table.add_row("Available ORT Providers", ", ".join(diag["available_providers"]))
     table.add_row("Selected GPU Tier", str(diag["selected_tier"]))
@@ -478,7 +614,16 @@ def doctor_cmd(
         f"{diag['active_provider']} ({diag['precision']}, batch_size={diag['batch_size']})",
     )
     table.add_row(
-        "Embedding Model", f"{diag['embedding_model']} ({diag['embedding_dimension']}d)"
+        "Embedding Model / Backend",
+        f"{diag['embedding_model']} ({diag['embedding_dimension']}d) | backend={diag.get('embedding_backend')} variant={diag.get('embedding_variant')}",
+    )
+    table.add_row(
+        "Reranker Backend",
+        f"{diag.get('reranker_backend')} ({diag.get('reranker_model')})",
+    )
+    table.add_row("Models Directory", str(diag.get("models_dir")))
+    table.add_row(
+        "Workspaces", ", ".join(diag.get("workspaces") or ["default"])
     )
     table.add_row(
         "Warmup / Sample Embed Latency",
@@ -496,6 +641,16 @@ def doctor_cmd(
         table.add_row(
             "ORT Package Conflict",
             f"[bold red]{diag['onnxruntime_conflict_warning']}[/bold red]",
+        )
+    if diag.get("legacy_model_cache_warning"):
+        table.add_row(
+            "Legacy Cache Env",
+            f"[yellow]{diag['legacy_model_cache_warning']}[/yellow]",
+        )
+    if diag.get("index_backend_mismatch_warning"):
+        table.add_row(
+            "Index Backend Mismatch",
+            f"[bold yellow]{diag['index_backend_mismatch_warning']}[/bold yellow]",
         )
     if diag.get("fallback_triggered"):
         table.add_row("Fallback Notice", f"[yellow]{diag['fallback_reason']}[/yellow]")
@@ -575,6 +730,16 @@ def bench_cmd(
     device: str | None = typer.Option(
         None, "--device", help="Device override ('auto', 'cpu', 'directml')."
     ),
+    profile: str = typer.Option(
+        "ci-deterministic",
+        "--profile",
+        help="Benchmark profile: 'ci-deterministic' (default, offline) or 'real-onnx' (verified weights).",
+    ),
+    no_rerank: bool = typer.Option(
+        False,
+        "--no-rerank",
+        help="Skip Stage-2 cross-encoder reranking during 'real-onnx' benchmark.",
+    ),
     output_md: str | None = typer.Option(
         None, "--output-md", help="Write Markdown benchmark report to file."
     ),
@@ -584,17 +749,27 @@ def bench_cmd(
     ci_gate: bool = typer.Option(
         False,
         "--ci-gate",
-        help=f"Enforce v{__version__} quality gates (exit code 1 on regression).",
+        help=f"Enforce v{__version__} quality gates (exit code 1 on regression, 2 on missing real-onnx weights).",
     ),
     as_json: bool = typer.Option(
         False, "--json", help="Emit raw JSON results to stdout."
     ),
 ) -> None:
-    """Run GoldPan Bench (Quad-Track: Firewall, Multilingual Retrieval, Repo Firewall, MCP Ergonomics)."""
-    from .bench.runner import GoldPanBenchRunner
+    """Run GoldPan Bench (Firewall, Legacy Track B, Track B v3.6, Repo Firewall, MCP Ergonomics)."""
+    from .bench.runner import BenchPrerequisiteError, GoldPanBenchRunner
 
     runner = GoldPanBenchRunner()
-    results = runner.run_all(device_override=device)
+    try:
+        results = runner.run_all(
+            device_override=device, profile=profile, no_rerank=no_rerank
+        )
+    except BenchPrerequisiteError as exc:
+        console.print(f"[bold yellow]⚠ Prerequisite Missing:[/bold yellow] {exc}")
+        raise typer.Exit(code=2) from exc
+    except ValueError as exc:
+        console.print(f"[bold red]✘ Invalid Benchmark Config:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
     md_report = runner.format_markdown_report(results)
 
     if output_md:
@@ -610,72 +785,13 @@ def bench_cmd(
         console.print(
             Panel(
                 md_report,
-                title=f"GoldPan Bench v{__version__} Evaluation Report",
+                title=f"GoldPan Bench v{__version__} Evaluation Report ({profile})",
                 border_style="green",
             )
         )
 
     if ci_gate:
-        tb = results["track_b"]["systems"]
-        ta = results["track_a"]
-        tc = results.get("track_c")
-        v3_r3 = tb["v3_0_e5_fts5_rrf"]["recall_at_3"]
-        v2_r3 = tb["v2_1_minilm_rrf"]["recall_at_3"]
-        tpr = ta["detection_tpr"]
-        san = ta["sanitization_rate"]
-        fpr = ta["hard_negative_fpr"]
-
-        failures: list[str] = []
-        if v3_r3 < 0.85 or v3_r3 <= v2_r3:
-            failures.append(
-                f"Track B Recall@3 gate failed: v3.0={v3_r3:.3f} vs v2.1={v2_r3:.3f}"
-            )
-        if tpr < 0.90:
-            failures.append(f"Track A Detection TPR gate failed: {tpr:.3f} < 0.90")
-        if san < 0.90:
-            failures.append(f"Track A Sanitization Rate gate failed: {san:.3f} < 0.90")
-        if fpr > 0.05:
-            failures.append(f"Track A Hard-Negative FPR gate failed: {fpr:.3f} > 0.05")
-
-        if tc:
-            tc_tpr = tc["detection_tpr"]
-            tc_fpr = tc["hard_negative_fpr"]
-            if tc_tpr < 0.95:
-                failures.append(
-                    f"Track C Detection TPR gate failed: {tc_tpr:.3f} < 0.95"
-                )
-            if tc_fpr > 0.00:
-                failures.append(
-                    f"Track C Hard-Negative FPR gate failed: {tc_fpr:.3f} > 0.00"
-                )
-
-        td = results.get("track_d")
-        if td:
-            if td["token_reduction_ratio"] < 0.60:
-                failures.append(
-                    f"Track D token reduction gate failed: {td['token_reduction_ratio']:.4f} < 0.60"
-                )
-            if td["evidence_misses"] != 0:
-                failures.append(
-                    f"Track D evidence misses gate failed: {td['evidence_misses']} != 0"
-                )
-            if td["contract_failures"] != 0:
-                failures.append(
-                    f"Track D contract failures gate failed: {td['contract_failures']} != 0"
-                )
-            if td["roots_escapes_allowed"] != 0:
-                failures.append(
-                    f"Track D roots escapes allowed gate failed: {td['roots_escapes_allowed']} != 0"
-                )
-            if td["roots_false_rejects"] != 0:
-                failures.append(
-                    f"Track D roots false rejects gate failed: {td['roots_false_rejects']} != 0"
-                )
-            if td["median_latency_ms"] >= 500.0:
-                failures.append(
-                    f"Track D median latency gate failed: {td['median_latency_ms']:.2f} ms >= 500.0 ms"
-                )
-
+        failures = runner.evaluate_ci_gates(results, profile=profile)
         if failures:
             for msg in failures:
                 console.print(f"[bold red]✘ CI Gate Failure:[/bold red] {msg}")
@@ -867,6 +983,282 @@ def mcp_uninstall_cmd(
     )
     if res.get("backup_path"):
         console.print(f"  Backup: {res['backup_path']}")
+
+
+models_app = typer.Typer(
+    name="models",
+    help="Manage local SHA-256-verified ONNX embedding and cross-encoder reranker weights.",
+)
+app.add_typer(models_app, name="models")
+
+
+@models_app.command("pull")
+def models_pull_cmd(
+    model_id: str | None = typer.Argument(
+        None,
+        help="Optional catalog model ID (defaults to multilingual-e5-small).",
+    ),
+    variant: str = typer.Option(
+        "auto",
+        "--variant",
+        help="Precision/quantization variant: 'auto', 'int8', 'fp16', or 'fp32'.",
+    ),
+    rerank: bool = typer.Option(
+        False,
+        "--rerank",
+        help="Also download the default cross-encoder reranker (mmarco-minilm-v2).",
+    ),
+    pull_all: bool = typer.Option(
+        False,
+        "--all",
+        help="Download both the default E5 embedder and default cross-encoder reranker.",
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Re-download and overwrite existing verified files."
+    ),
+    no_resume: bool = typer.Option(
+        False, "--no-resume", help="Disable HTTP Range resume for partial downloads."
+    ),
+    offline: bool = typer.Option(
+        False, "--offline", help="Refuse network downloads (exit non-zero)."
+    ),
+    models_dir: str | None = typer.Option(
+        None, "--models-dir", help="Override local model storage directory."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Download pinned ONNX model weights with SHA-256 verification."""
+    from rich.progress import (
+        BarColumn,
+        DownloadColumn,
+        Progress,
+        TextColumn,
+        TransferSpeedColumn,
+    )
+
+    from .kb import model_hub
+    from .kb.onnx_embedder import (
+        _detect_onnxruntime_package_conflicts,
+        select_onnx_providers,
+    )
+
+    selection = select_onnx_providers()
+    _ort_pkgs, ort_conflict, ort_conflict_warn = _detect_onnxruntime_package_conflicts()
+    warnings: list[str] = []
+    if ort_conflict_warn:
+        warnings.append(ort_conflict_warn)
+    requested_dev = os.environ.get("GOLDPAN_DEVICE", "").strip().lower()
+    if (
+        requested_dev == "directml"
+        and "DmlExecutionProvider" not in selection.available_providers
+    ):
+        warnings.append(
+            "GOLDPAN_DEVICE=directml requested, but DmlExecutionProvider is unavailable. "
+            f'Install: pip install "{DIST_NAME}[directml]" (remove plain onnxruntime first).'
+        )
+
+    targets: list[str] = []
+    if model_id is not None:
+        targets.append(model_id.strip())
+    elif pull_all:
+        targets.extend(
+            [model_hub.DEFAULT_EMBEDDER_MODEL_ID, model_hub.DEFAULT_RERANKER_MODEL_ID]
+        )
+    else:
+        targets.append(model_hub.DEFAULT_EMBEDDER_MODEL_ID)
+        if rerank:
+            targets.append(model_hub.DEFAULT_RERANKER_MODEL_ID)
+
+    # Deduplicate while preserving order
+    targets = list(dict.fromkeys(targets))
+
+    if not as_json:
+        for w in warnings:
+            console.print(f"[bold yellow]Warning:[/bold yellow] {w}")
+
+    results: list[dict] = []
+    try:
+        if as_json:
+            for tid in targets:
+                results.append(
+                    model_hub.pull_model(
+                        tid,
+                        variant=variant,
+                        active_provider=selection.active_provider,
+                        models_dir=models_dir,
+                        force=force,
+                        resume=not no_resume,
+                        offline=offline,
+                    )
+                )
+        else:
+            with Progress(
+                TextColumn("[bold cyan]{task.description}"),
+                BarColumn(),
+                DownloadColumn(),
+                TransferSpeedColumn(),
+                console=console,
+            ) as progress:
+                for tid in targets:
+                    task_ids: dict[str, object] = {}
+
+                    def _on_progress(fname: str, done: int, total: int, _t=task_ids, _m=tid) -> None:
+                        key = f"{_m}/{fname}"
+                        if key not in _t:
+                            _t[key] = progress.add_task(key, total=total)
+                        progress.update(_t[key], completed=done, total=total)  # type: ignore[arg-type]
+
+                    res = model_hub.pull_model(
+                        tid,
+                        variant=variant,
+                        active_provider=selection.active_provider,
+                        models_dir=models_dir,
+                        force=force,
+                        resume=not no_resume,
+                        offline=offline,
+                        progress_cb=_on_progress,
+                    )
+                    results.append(res)
+    except (ValueError, RuntimeError) as exc:
+        if as_json:
+            typer.echo(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "ok": True,
+                    "active_provider": selection.active_provider,
+                    "onnxruntime_package_conflict": ort_conflict,
+                    "warnings": warnings,
+                    "pulled": results,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    for res in results:
+        console.print(
+            f"[bold green]✔ Ready:[/bold green] [cyan]{res['model_id']}[/cyan] "
+            f"({res['variant']}, {res['license']}) -> {res['models_dir']}"
+        )
+
+
+@models_app.command("list")
+def models_list_cmd(
+    models_dir: str | None = typer.Option(
+        None, "--models-dir", help="Override local model storage directory."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """List catalog ONNX models and local installation status (100% offline)."""
+    from .kb import model_hub
+
+    status = model_hub.list_models_status(models_dir=models_dir, verify_checksums=False)
+    if as_json:
+        typer.echo(json.dumps(status, ensure_ascii=False, indent=2))
+        return
+
+    table = Table(title=f"GoldPan ONNX Model Hub ({status['models_dir']})")
+    table.add_column("Model ID", style="bold cyan")
+    table.add_column("Role")
+    table.add_column("License")
+    table.add_column("Installed Variants")
+    table.add_column("Valid Variants")
+    for m in status["models"]:
+        table.add_row(
+            m["model_id"],
+            m["role"],
+            m["license"],
+            ", ".join(m["installed_variants"]) or "-",
+            ", ".join(m["valid_variants"]) or "-",
+        )
+    console.print(table)
+
+
+@models_app.command("verify")
+def models_verify_cmd(
+    model_id: str | None = typer.Argument(None, help="Optional catalog model ID."),
+    full: bool = typer.Option(
+        True,
+        "--full/--fast",
+        help="Recompute full streaming SHA-256 (--full, default) or manifest/size check (--fast).",
+    ),
+    models_dir: str | None = typer.Option(
+        None, "--models-dir", help="Override local model storage directory."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Verify integrity of locally installed ONNX models (exits 1 on mismatch)."""
+    from .kb import model_hub
+
+    try:
+        res = model_hub.verify_models(model_id=model_id, models_dir=models_dir, full=full)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    elif res["ok"]:
+        console.print(
+            f"[bold green]✔ Verification passed[/bold green] "
+            f"({res['checked_variants']} variant(s), mode={res['checksum_mode']})."
+        )
+    else:
+        for fail in res["failures"]:
+            console.print(f"[bold red]✖ {fail}[/bold red]")
+    if not res["ok"]:
+        raise typer.Exit(code=1)
+
+
+@models_app.command("remove")
+def models_remove_cmd(
+    model_id: str = typer.Argument(..., help="Catalog model ID to remove."),
+    variant: str | None = typer.Option(
+        None, "--variant", help="Remove only a specific variant ('int8', 'fp16', 'fp32')."
+    ),
+    remove_all: bool = typer.Option(
+        False, "--all", help="Remove all installed variants for this model."
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    models_dir: str | None = typer.Option(
+        None, "--models-dir", help="Override local model storage directory."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Remove locally installed ONNX model weights."""
+    from .kb import model_hub
+
+    if not yes and not as_json:
+        confirmed = typer.confirm(
+            f"Remove model '{model_id}' ({'all variants' if (remove_all or variant is None) else variant})?"
+        )
+        if not confirmed:
+            raise typer.Abort()
+    try:
+        res = model_hub.remove_model(
+            model_id,
+            variant=variant,
+            all_variants=remove_all,
+            models_dir=models_dir,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if res["removed"]:
+        console.print(f"[bold green]✔ Removed[/bold green] {', '.join(res['removed_paths'])}")
+    else:
+        console.print(f"[yellow]No installed files found for '{model_id}'.[/yellow]")
 
 
 @app.command("version")

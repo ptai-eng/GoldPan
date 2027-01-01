@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.metadata
+import importlib.util
 import math
 import os
 import platform
@@ -14,9 +15,15 @@ from typing import Any
 
 import numpy as np
 
-from ..core.paths import DIST_NAME
+from ..core.paths import (
+    DIST_NAME,
+    is_legacy_model_cache_env,
+    resolve_default_models_dir,
+)
 from ..core.paths import resolve_default_chroma_dir as _resolve_default_chroma_dir
 from ..filters.vn_encoding import fold_vietnamese_diacritics, normalize_vietnamese_text
+from . import model_hub
+from .workspaces import DEFAULT_WORKSPACE, parse_workspace_from_collection_name
 
 try:
     import onnxruntime as ort
@@ -200,6 +207,42 @@ _SEMANTIC_CONCEPT_CLUSTERS: list[tuple[str, list[str]]] = [
 ]
 
 
+def load_configured_tokenizer(
+    tok_path: str | Path,
+    *,
+    max_length: int,
+    truncation_strategy: str = "longest_first",
+    pad_id: int | None = None,
+    pad_token: str = "<pad>",
+) -> Any:
+    """Load a HuggingFace tokenizer compatible with both tokenizers 0.20+ and 1.0+."""
+    import tokenizers as _tk
+
+    tok = _tk.Tokenizer.from_file(str(tok_path))
+    if hasattr(tok, "enable_truncation"):
+        try:
+            tok.enable_truncation(max_length=max_length, strategy=truncation_strategy)
+        except Exception:
+            tok.enable_truncation(max_length=max_length)
+        if pad_id is not None:
+            tok.enable_padding(pad_id=pad_id, pad_token=pad_token)
+        elif hasattr(tok, "no_padding"):
+            tok.no_padding()
+        return tok
+
+    try:
+        tok.truncation = _tk.Truncation(
+            max_length=max_length, strategy=truncation_strategy
+        )
+    except Exception:
+        tok.truncation = _tk.Truncation(max_length=max_length)
+    if pad_id is not None:
+        tok.padding = _tk.Padding(pad_id=pad_id, pad_token=pad_token)
+    else:
+        tok.padding = None
+    return tok.compile()
+
+
 def select_onnx_providers(device_override: str | None = None) -> ProviderSelection:
     """Select the optimal ONNX Runtime execution provider across Tier 1, Tier 2, and Tier 3."""
     requested = (
@@ -333,24 +376,28 @@ class MultilingualE5EmbeddingFunction:
 
     MODEL_NAME = "intfloat/multilingual-e5-small"
     DIMENSION = 384
+    embedding_backend: str = "deterministic_fallback"
 
     def __init__(
         self,
         device_override: str | None = None,
         cache_dir: str | Path | None = None,
+        *,
+        models_dir: str | Path | None = None,
+        force_deterministic: bool = False,
     ) -> None:
         self.provider_selection = select_onnx_providers(device_override=device_override)
         self.batch_size = self.provider_selection.batch_size
-        self.cache_dir = Path(
-            cache_dir
-            or os.environ.get(
-                "GOLDPAN_MODEL_CACHE",
-                Path.home() / ".cache" / "goldpan" / "models" / "multilingual-e5-small",
-            )
-        )
+        self.models_dir = resolve_default_models_dir(models_dir)
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.force_deterministic = bool(force_deterministic)
         self._ort_session: Any = None
         self._tokenizer: Any = None
         self._onnx_lock = threading.Lock()
+        self.embedding_backend: str = "deterministic_fallback"
+        self.loaded_variant: str | None = None
+        self.loaded_model_path: str | None = None
+        self.backend_status_reason: str = "model_not_pulled"
         self._try_load_cached_onnx_session()
 
     @staticmethod
@@ -364,42 +411,108 @@ class MultilingualE5EmbeddingFunction:
             "active_provider": self.provider_selection.active_provider,
             "precision": self.provider_selection.precision,
             "batch_size": self.batch_size,
+            "embedding_backend": self.embedding_backend,
+            "loaded_variant": self.loaded_variant,
         }
 
+    def _set_fallback_state(self, reason: str, *, triggered: bool = True) -> None:
+        self._ort_session = None
+        self._tokenizer = None
+        self.embedding_backend = "deterministic_fallback"
+        self.loaded_variant = None
+        self.loaded_model_path = None
+        self.backend_status_reason = reason
+        self.provider_selection.fallback_triggered = triggered
+        self.provider_selection.fallback_reason = reason
+
     def _try_load_cached_onnx_session(self) -> None:
-        """Load cached ONNX model & tokenizer if present on disk; gracefully fall back if offline."""
-        if ort is None or not self.cache_dir.exists():
+        """Load SHA-256-verified ONNX model & tokenizer via Model Hub; fail closed honestly on errors."""
+        if self.force_deterministic:
+            self._set_fallback_state("forced_deterministic_profile", triggered=False)
             return
-        onnx_candidates = [
-            self.cache_dir
-            / (
-                "model_int8.onnx"
-                if self.provider_selection.precision == "INT8"
-                else "model.onnx"
-            ),
-            self.cache_dir / "model.onnx",
-            self.cache_dir / "model_quantized.onnx",
-        ]
-        tok_path = self.cache_dir / "tokenizer.json"
-        onnx_file = next((p for p in onnx_candidates if p.exists()), None)
-        if onnx_file is None or not tok_path.exists():
+        if ort is None:
+            self._set_fallback_state(
+                "onnxruntime_not_installed: install goldpan[kb] to enable real ONNX embeddings"
+            )
             return
         try:
-            from tokenizers import Tokenizer
+            _tok_spec = importlib.util.find_spec("tokenizers")
+        except (ImportError, ValueError):
+            _tok_spec = None
+        if _tok_spec is None:
+            self._set_fallback_state(
+                "tokenizers_not_installed: install goldpan[kb] (tokenizers>=0.20.0) to enable real ONNX embeddings"
+            )
+            return
 
-            self._tokenizer = Tokenizer.from_file(str(tok_path))
-            self._tokenizer.enable_truncation(max_length=512)
-            self._tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
-            self._ort_session = ort.InferenceSession(
+        preferred_variants = model_hub.recommended_variants_for_provider(
+            model_hub.DEFAULT_EMBEDDER_MODEL_ID,
+            self.provider_selection.active_provider,
+        )
+        # Support explicit flat legacy cache_dir or GOLDPAN_MODEL_CACHE seamlessly.
+        legacy_dir = self.cache_dir
+        if legacy_dir is None and is_legacy_model_cache_env():
+            env_legacy = os.environ.get("GOLDPAN_MODEL_CACHE")
+            if env_legacy and env_legacy.strip():
+                legacy_dir = Path(env_legacy.strip())
+
+        variant, files_map, reason = model_hub.resolve_verified_model_files(
+            model_hub.DEFAULT_EMBEDDER_MODEL_ID,
+            preferred_variants,
+            models_dir=self.models_dir,
+            legacy_cache_dir=legacy_dir,
+            verify_sha256=True,
+        )
+        if variant is None or files_map is None:
+            hint = (
+                " Run `goldpan models pull` to download verified ONNX weights."
+                if reason == "model_not_pulled"
+                else " Run `goldpan models pull --force` to repair corrupted weights."
+            )
+            self._set_fallback_state(f"{reason}:{hint}")
+            return
+
+        onnx_file = next(
+            (p for name, p in files_map.items() if name.endswith(".onnx")),
+            None,
+        )
+        tok_path = files_map.get("tokenizer.json")
+        if onnx_file is None or tok_path is None:
+            self._set_fallback_state("model_not_pulled: missing onnx or tokenizer.json")
+            return
+
+        try:
+            tokenizer = load_configured_tokenizer(
+                tok_path,
+                max_length=512,
+                truncation_strategy="longest_first",
+                pad_id=1,
+                pad_token="<pad>",
+            )
+
+            sess_options = ort.SessionOptions()
+            if "DmlExecutionProvider" in self.provider_selection.provider_chain:
+                sess_options.enable_mem_pattern = False
+                sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+
+            session = ort.InferenceSession(
                 str(onnx_file),
+                sess_options=sess_options,
                 providers=self.provider_selection.provider_chain,
             )
+            self._tokenizer = tokenizer
+            self._ort_session = session
+            self.embedding_backend = "onnx_model"
+            self.loaded_variant = variant
+            self.loaded_model_path = str(onnx_file)
+            self.backend_status_reason = "ok"
+            # Sync reported precision with actually loaded variant
+            self.provider_selection.precision = variant.upper()
+            if not self.provider_selection.fallback_triggered:
+                self.provider_selection.fallback_reason = ""
         except Exception as exc:
-            self._ort_session = None
-            self._tokenizer = None
-            self.provider_selection.fallback_triggered = True
-            self.provider_selection.fallback_reason = f"ONNX model load fallback: {exc}"
             self.provider_selection.active_provider = "CPUExecutionProvider"
+            self._set_fallback_state(f"ort_load_error: {exc}")
 
     @staticmethod
     def format_passage(text: str) -> str:
@@ -446,12 +559,11 @@ class MultilingualE5EmbeddingFunction:
                     results.extend(self._encode_onnx_subbatch(batch))
                     continue
                 except Exception as exc:
-                    self.provider_selection.fallback_triggered = True
-                    self.provider_selection.fallback_reason = (
-                        f"ORT runtime fallback to CPU semantic projection: {exc}"
-                    )
-                    self.provider_selection.active_provider = "CPUExecutionProvider"
-                    self._ort_session = None
+                    with self._onnx_lock:
+                        self.provider_selection.active_provider = "CPUExecutionProvider"
+                        self._set_fallback_state(
+                            f"ort_runtime_error: {exc}"
+                        )
             results.extend(self._encode_deterministic_multilingual(batch))
         return results
 
@@ -473,11 +585,19 @@ class MultilingualE5EmbeddingFunction:
                 inputs["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
 
             outputs = self._ort_session.run(None, inputs)
-        token_embeddings = outputs[0]  # (batch, seq_len, hidden_dim)
-        mask_expanded = np.expand_dims(attention_mask, axis=-1).astype(np.float32)
-        sum_embeddings = np.sum(token_embeddings * mask_expanded, axis=1)
-        sum_mask = np.clip(np.sum(mask_expanded, axis=1), a_min=1e-9, a_max=None)
-        pooled = sum_embeddings / sum_mask
+            raw_out = np.asarray(outputs[0], dtype=np.float32)
+
+        if raw_out.ndim == 3:
+            mask_expanded = np.expand_dims(attention_mask, axis=-1).astype(np.float32)
+            sum_embeddings = np.sum(raw_out * mask_expanded, axis=1)
+            sum_mask = np.clip(np.sum(mask_expanded, axis=1), a_min=1e-9, a_max=None)
+            pooled = sum_embeddings / sum_mask
+        elif raw_out.ndim == 2:
+            pooled = raw_out
+        else:
+            raise RuntimeError(
+                f"Unexpected ONNX embedder output shape: {raw_out.shape} (expected 2D or 3D)."
+            )
         norms = np.clip(
             np.linalg.norm(pooled, axis=1, keepdims=True), a_min=1e-9, a_max=None
         )
@@ -557,6 +677,7 @@ class LegacyMiniLMEmbeddingFunction:
     """
 
     DIMENSION = 384
+    embedding_backend: str = "deterministic_fallback"
 
     @staticmethod
     def name() -> str:
@@ -626,15 +747,53 @@ def _detect_onnxruntime_package_conflicts() -> tuple[list[str], bool, str | None
     return ordered, False, None
 
 
+def _tokenizers_installed() -> bool:
+    try:
+        import tokenizers  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _probe_reranker_status(
+    active_provider: str, models_dir: Path
+) -> tuple[str, str | None, str | None]:
+    """Read-only zero-ORT probe for reranker availability."""
+    model_id = (
+        os.environ.get("GOLDPAN_RERANKER_MODEL", "").strip()
+        or model_hub.DEFAULT_RERANKER_MODEL_ID
+    )
+    if model_id not in model_hub.MODEL_CATALOG:
+        return ("unavailable", model_id, None)
+    if ort is None or not _tokenizers_installed():
+        return ("not_installed", model_id, None)
+    preferred = model_hub.recommended_variants_for_provider(model_id, active_provider)
+    variant, _files, reason = model_hub.resolve_verified_model_files(
+        model_id, preferred, models_dir=models_dir, verify_sha256=False
+    )
+    if variant is not None and reason == "ok":
+        return ("onnx_reranker", model_id, variant)
+    return ("not_installed" if reason == "model_not_pulled" else "unavailable", model_id, None)
+
+
 def collect_doctor_diagnostics(
     persist_dir: str | None = None, device_override: str | None = None
 ) -> dict[str, Any]:
-    """Collect hardware, ONNX Runtime, execution provider, SQLite FTS5, and ChromaDB v2/v3 diagnostics."""
-    selection = select_onnx_providers(device_override=device_override)
+    """Collect hardware, ONNX Runtime, Model Hub, SQLite FTS5, and multi-workspace Chroma diagnostics."""
+    # Single source of truth: read provider_selection directly from embedder.
     embedder = MultilingualE5EmbeddingFunction(device_override=device_override)
+    selection = embedder.provider_selection
+    tok_installed = _tokenizers_installed()
+    models_dir = embedder.models_dir
+    legacy_cache_warn = (
+        "GOLDPAN_MODEL_CACHE is deprecated; migrate to GOLDPAN_MODELS_DIR."
+        if is_legacy_model_cache_env()
+        else None
+    )
 
     t0 = time.perf_counter()
-    sample_vec = embedder.embed_query("Kiểm tra chẩn đoán hệ thống GoldPan AI v3.0")
+    sample_vec = embedder.embed_query("Kiểm tra chẩn đoán hệ thống GoldPan AI v3.6")
     inference_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     resolved_dir = resolve_default_chroma_dir(persist_dir)
@@ -642,10 +801,17 @@ def collect_doctor_diagnostics(
     ort_packages, ort_conflict, ort_conflict_warning = (
         _detect_onnxruntime_package_conflicts()
     )
+    reranker_backend, reranker_model, _reranker_variant = _probe_reranker_status(
+        selection.active_provider, models_dir
+    )
 
     v2_count = 0
     v3_count = 0
     existing_collections: list[str] = []
+    discovered_workspaces: set[str] = {DEFAULT_WORKSPACE}
+    mismatch_warnings: list[str] = []
+    index_backend_mismatch = False
+
     if resolved_dir.exists():
         try:
             import chromadb
@@ -655,12 +821,45 @@ def collect_doctor_diagnostics(
             for col in cols:
                 col_name = col.name if hasattr(col, "name") else str(col)
                 existing_collections.append(col_name)
+                ws = parse_workspace_from_collection_name(col_name)
+                if ws is not None:
+                    discovered_workspaces.add(ws)
                 if col_name == "goldpan_kb_local":
                     v2_count = client.get_collection("goldpan_kb_local").count()
                 elif col_name == "goldpan_kb_e5_v3":
                     v3_count = client.get_collection("goldpan_kb_e5_v3").count()
+
+                # Authoritative full scan (force_scan=True semantics) for vector-space poisoning.
+                if col_name == "goldpan_kb_e5_v3" or col_name.startswith(
+                    "goldpan_kb_e5_v3__ws_"
+                ):
+                    try:
+                        c_obj = client.get_collection(col_name)
+                        res = c_obj.get(include=["metadatas"])
+                        metas = res.get("metadatas") or []
+                        distinct = frozenset(
+                            (m.get("embedding_backend") or "legacy_untagged")
+                            if isinstance(m, dict)
+                            else "legacy_untagged"
+                            for m in metas
+                        )
+                        if distinct and (
+                            len(distinct) > 1
+                            or any(b != embedder.embedding_backend for b in distinct)
+                        ):
+                            index_backend_mismatch = True
+                            ws_label = ws or DEFAULT_WORKSPACE
+                            mismatch_warnings.append(
+                                f"workspace '{ws_label}' ({col_name}) contains backends {sorted(distinct)} "
+                                f"while active backend is '{embedder.embedding_backend}'; "
+                                f"run `goldpan reindex --workspace {ws_label}`."
+                            )
+                    except Exception:
+                        pass
         except Exception:
             pass
+
+    mismatch_warning = "; ".join(mismatch_warnings) if mismatch_warnings else None
 
     return {
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
@@ -669,6 +868,7 @@ def collect_doctor_diagnostics(
         "installed_onnxruntime_packages": ort_packages,
         "onnxruntime_package_conflict": ort_conflict,
         "onnxruntime_conflict_warning": ort_conflict_warning,
+        "tokenizers_installed": tok_installed,
         "available_providers": selection.available_providers,
         "selected_tier": selection.tier,
         "active_provider": selection.active_provider,
@@ -680,6 +880,16 @@ def collect_doctor_diagnostics(
         "sample_embed_ms": inference_ms,
         "embedding_model": embedder.MODEL_NAME,
         "embedding_dimension": len(sample_vec),
+        "embedding_backend": embedder.embedding_backend,
+        "embedding_variant": embedder.loaded_variant,
+        "embedding_model_path": embedder.loaded_model_path,
+        "models_dir": str(models_dir),
+        "legacy_model_cache_warning": legacy_cache_warn,
+        "reranker_backend": reranker_backend,
+        "reranker_model": reranker_model,
+        "index_backend_mismatch": index_backend_mismatch,
+        "index_backend_mismatch_warning": mismatch_warning,
+        "workspaces": sorted(discovered_workspaces),
         "persist_dir": str(resolved_dir),
         "sqlite_fts5_db": str(fts_db),
         "sqlite_fts5_exists": fts_db.exists(),

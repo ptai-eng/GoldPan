@@ -1,0 +1,542 @@
+{
+  "version": "3.6.0",
+  "description": "Held-out frozen v3.6 multilingual & Vietnamese retrieval benchmark (30 docs with near-miss distractors, 44 queries across 4 domains and 4 categories, zero overlap with deterministic concept clusters).",
+  "corpus": [
+    {
+      "doc_id": "v36_legal_land_transfer",
+      "domain": "vi_legal",
+      "language": "vi",
+      "source": "luat_dat_dai_chuyen_nhuong.md",
+      "text": "Hợp đồng chuyển nhượng quyền sử dụng đất phải được lập thành văn bản và công chứng hoặc chứng thực tại tổ chức hành nghề công chứng. Sau khi ký hợp đồng, bên nhận chuyển nhượng có nghĩa vụ nộp hồ sơ đăng ký biến động đất đai trong thời hạn 30 ngày kể từ ngày có biến động và hoàn thành nghĩa vụ nộp lệ phí trước bạ cùng thuế thu nhập cá nhân trước khi được cấp giấy chứng nhận mới."
+    },
+    {
+      "doc_id": "v36_legal_land_lease_distractor",
+      "domain": "vi_legal",
+      "language": "vi",
+      "source": "luat_dat_dai_thue_kcn.md",
+      "text": "Đối với dự án thuê đất trả tiền thuê đất hằng năm trong khu công nghiệp, nhà đầu tư được xem xét miễn tiền thuê đất trong thời gian xây dựng cơ bản tối đa không quá 03 năm kể từ ngày có quyết định cho thuê đất. Doanh nghiệp thuê đất trả tiền hằng năm không được chuyển nhượng quyền sử dụng đất mà chỉ được bán tài sản gắn liền với đất khi đáp ứng đủ điều kiện pháp luật."
+    },
+    {
+      "doc_id": "v36_legal_enterprise_charter",
+      "domain": "vi_legal",
+      "language": "vi",
+      "source": "luat_doanh_nghiep_co_phan.md",
+      "text": "Khi thành lập công ty cổ phần, các cổ đông sáng lập phải cùng nhau đăng ký mua ít nhất 20 phần trăm tổng số cổ phần phổ thông được quyền chào bán tại thời điểm đăng ký doanh nghiệp. Toàn bộ số cổ phần đã đăng ký mua phải được thanh toán đủ trong thời hạn 90 ngày kể từ ngày cấp giấy chứng nhận đăng ký doanh nghiệp, trừ trường hợp điều lệ quy định thời hạn ngắn hơn."
+    },
+    {
+      "doc_id": "v36_legal_llc_distractor",
+      "domain": "vi_legal",
+      "language": "vi",
+      "source": "luat_doanh_nghiep_tnhh.md",
+      "text": "Thành viên công ty trách nhiệm hữu hạn hai thành viên trở lên phải góp đủ và đúng loại tài sản đã cam kết trong vòng 90 ngày kể từ ngày được cấp giấy chứng nhận đăng ký doanh nghiệp. Khi muốn chuyển nhượng phần vốn góp, thành viên bắt buộc phải chào bán phần vốn đó cho các thành viên còn lại theo tỷ lệ tương ứng với phần vốn góp trước khi chuyển nhượng cho người không phải thành viên."
+    },
+    {
+      "doc_id": "v36_legal_consumer_warranty",
+      "domain": "vi_legal",
+      "language": "vi",
+      "source": "luat_bao_ve_nguoi_tieu_dung.md",
+      "text": "Trong thời gian thực hiện bảo hành sản phẩm hàng hóa có khuyết tật kỹ thuật, tổ chức kinh doanh phải cung cấp cho người tiêu dùng sản phẩm, hàng hóa tương tự để sử dụng tạm thời hoặc có hình thức giải quyết khác được người tiêu dùng chấp nhận. Nếu đã thực hiện bảo hành từ 03 lần trở lên trong thời hạn bảo hành mà vẫn không khắc phục được lỗi, bên bán phải đổi mới sản phẩm hoặc hoàn lại tiền."
+    },
+    {
+      "doc_id": "v36_legal_electronic_invoice",
+      "domain": "vi_legal",
+      "language": "vi",
+      "source": "quy_dinh_hoa_don_dien_tu.md",
+      "text": "Thời điểm lập hóa đơn điện tử có mã của cơ quan thuế đối với cung cấp dịch vụ là thời điểm hoàn thành việc cung cấp dịch vụ hoặc thời điểm thu tiền trước, không phân biệt đã thu được tiền hay chưa. Trường hợp hóa đơn đã gửi người mua bị sai sót về mã số thuế hoặc số tiền thì người bán phải lập hóa đơn điều chỉnh hoặc thay thế và gửi thông báo giải trình theo mẫu quy định."
+    },
+    {
+      "doc_id": "v36_legal_gdpr_breach_en",
+      "domain": "vi_legal",
+      "language": "en",
+      "source": "eu_gdpr_article_33.md",
+      "text": "Under GDPR Article 33, a data controller must notify the competent supervisory authority of a personal data breach without undue delay and, where feasible, not later than 72 hours after becoming aware of it. Notifications must describe the nature of the breach, approximate number of affected individuals, likely consequences, and mitigation measures taken."
+    },
+    {
+      "doc_id": "v36_legal_incoterms_cif_en",
+      "domain": "vi_legal",
+      "language": "en",
+      "source": "incoterms_2020_cif_summary.md",
+      "text": "Under Incoterms 2020 CIF (Cost, Insurance and Freight), the seller pays marine freight and minimum-cover cargo insurance to the named destination port, yet the risk of loss or damage transfers from seller to buyer once the goods are loaded on board the vessel at the port of shipment."
+    },
+    {
+      "doc_id": "v36_swe_k8s_hpa",
+      "domain": "software_eng",
+      "language": "vi",
+      "source": "kubernetes_hpa_guide.md",
+      "text": "Bộ tự động điều chỉnh số lượng bản sao Horizontal Pod Autoscaler (HPA) trong Kubernetes sử dụng cửa sổ ổn định stabilizationWindowSeconds để tránh hiện tượng co giãn liên tục (thrashing) khi mức tiêu thụ CPU dao động đột ngột. Khi giảm tải, mặc định hệ thống đợi 300 giây trước khi thu hồi bớt pod nhằm đảm bảo độ trễ phản hồi ổn định."
+    },
+    {
+      "doc_id": "v36_swe_k8s_pdb_distractor",
+      "domain": "software_eng",
+      "language": "vi",
+      "source": "kubernetes_pdb_guide.md",
+      "text": "PodDisruptionBudget (PDB) giới hạn số lượng pod của một ứng dụng có thể bị gián đoạn đồng thời trong các hoạt động bảo trì tự nguyện như drain node hoặc nâng cấp phiên bản Kubernetes. Quản trị viên nên cấu hình minAvailable hoặc maxUnavailable thay vì tắt cơ chế bảo vệ để duy trì tính sẵn sàng cao."
+    },
+    {
+      "doc_id": "v36_swe_raft_consensus",
+      "domain": "software_eng",
+      "language": "vi",
+      "source": "distributed_raft_notes.md",
+      "text": "Giao thức đồng thuận Raft duy trì nhất quán nhật ký sao chép bằng cách bầu chọn một nút dẫn đầu (leader) duy nhất trong mỗi nhiệm kỳ (term). Các nút follower dùng bộ đếm thời gian bầu cử ngẫu nhiên (randomized election timeout) để ngăn chặn tình trạng chia phiếu vô hạn và leader gửi gói tin AppendEntries định kỳ làm nhịp tim heartbeat nhằm tránh phân mảnh mạng split-brain."
+    },
+    {
+      "doc_id": "v36_swe_cicd_canary",
+      "domain": "software_eng",
+      "language": "vi",
+      "source": "deployment_canary_runbook.md",
+      "text": "Quy trình triển khai từng phần canary deployment điều hướng 5 phần trăm lưu lượng thực sang phiên bản mới và giám sát ngân sách lỗi error budget theo thời gian thực. Nếu tỷ lệ lỗi HTTP 5xx vượt ngưỡng 1 phần trăm hoặc độ trễ phân vị p99 tăng gấp đôi trong 5 phút liên tục, đường ống sẽ tự động quay lui (rollback) về bản ổn định trước đó."
+    },
+    {
+      "doc_id": "v36_swe_grpc_deadlines",
+      "domain": "software_eng",
+      "language": "vi",
+      "source": "grpc_microservices_patterns.md",
+      "text": "Lan truyền thời hạn xử lý deadline propagation trong hệ thống microservices dùng gRPC giúp dịch vụ hạ nguồn biết chính xác quỹ thời gian còn lại từ yêu cầu gốc. Khi thời hạn hết hiệu lực, ngữ cảnh thực thi bị hủy bỏ ở cả máy khách lẫn máy chủ để tránh hiện tượng hết thời gian chờ dây chuyền (cascading timeouts) và dồn ứ hàng đợi."
+    },
+    {
+      "doc_id": "v36_swe_postgres_vacuum_en",
+      "domain": "software_eng",
+      "language": "en",
+      "source": "postgresql_autovacuum_ops.md",
+      "text": "PostgreSQL autovacuum reclaims storage occupied by dead tuples produced during high-churn UPDATE and DELETE workloads and advances the relation frozen transaction ID. If autovacuum falls behind, table bloat degrades sequential scans and approaching transaction ID wraparound forces the database into emergency read-only shutdown."
+    },
+    {
+      "doc_id": "v36_swe_postgres_replication_distractor_en",
+      "domain": "software_eng",
+      "language": "en",
+      "source": "postgresql_streaming_replication.md",
+      "text": "PostgreSQL streaming replication continuously ships Write-Ahead Logging (WAL) records from the primary instance to standby replicas. Configuring synchronous_commit to remote_apply guarantees zero committed transaction loss on failover at the expense of higher commit latency across regions."
+    },
+    {
+      "doc_id": "v36_swe_oauth_pkce_en",
+      "domain": "software_eng",
+      "language": "en",
+      "source": "oauth2_pkce_rfc7636.md",
+      "text": "Public OAuth 2.0 clients such as single-page web apps and mobile binaries must enforce Proof Key for Code Exchange (PKCE). The client generates a high-entropy code_verifier, hashes it with SHA-256 into a code_challenge during authorization, and presents the original verifier during token exchange to thwart authorization code interception attacks."
+    },
+    {
+      "doc_id": "v36_fin_ifrs16_lease",
+      "domain": "finance",
+      "language": "vi",
+      "source": "chuan_muc_ifrs16_thue_tai_san.md",
+      "text": "Theo chuẩn mực kế toán quốc tế IFRS 16 về thuê tài sản, bên đi thuê phải ghi nhận tài sản quyền sử dụng (ROU) và khoản nợ phải trả tiền thuê tương ứng ngay trên bảng cân đối kế toán thay vì treo ngoài bảng như trước. Quy định này cho phép miễn trừ đối với các hợp đồng thuê ngắn hạn có thời hạn từ 12 tháng trở xuống và tài sản thuê có giá trị nhỏ."
+    },
+    {
+      "doc_id": "v36_fin_inventory_fifo_distractor",
+      "domain": "finance",
+      "language": "vi",
+      "source": "chuan_muc_hang_ton_kho.md",
+      "text": "Giá trị hàng tồn kho cuối kỳ có thể được tính theo phương pháp nhập trước xuất trước (FIFO) hoặc bình quân gia quyền tùy đặc thù ngành hàng. Cuối năm tài chính, doanh nghiệp phải lập dự phòng giảm giá hàng tồn kho nếu giá trị thuần có thể thực hiện được thấp hơn giá gốc ghi trên sổ kế toán."
+    },
+    {
+      "doc_id": "v36_fin_fx_hedging",
+      "domain": "finance",
+      "language": "vi",
+      "source": "phong_ngua_rui_ro_ty_gia.md",
+      "text": "Doanh nghiệp nhập khẩu nguyên vật liệu thanh toán bằng đồng USD có thể phòng ngừa rủi ro biến động tỷ giá hối đoái thông qua hợp đồng kỳ hạn ngoại hối (FX forward) để khóa cứng tỷ giá tương lai hoặc mua quyền chọn ngoại tệ (currency option) nhằm giữ quyền hưởng lợi nếu tỷ giá diễn biến thuận lợi."
+    },
+    {
+      "doc_id": "v36_fin_aml_kyc",
+      "domain": "finance",
+      "language": "vi",
+      "source": "quy_trinh_aml_kyc_ngan_hang.md",
+      "text": "Quy trình nhận biết khách hàng KYC và phòng chống rửa tiền AML bắt buộc tổ chức tài chính phải xác minh chủ sở hữu hưởng lợi cuối cùng (UBO) nắm giữ trực tiếp hoặc gián tiếp từ 25 phần trăm vốn điều lệ hoặc quyền biểu quyết trở lên. Mọi luồng tiền có dấu hiệu cấu trúc chia nhỏ nhằm né ngưỡng kê khai đều phải lập báo cáo giao dịch đáng ngờ STR gửi cơ quan quản lý."
+    },
+    {
+      "doc_id": "v36_fin_duration_convexity_en",
+      "domain": "finance",
+      "language": "en",
+      "source": "fixed_income_duration_convexity.md",
+      "text": "Modified duration measures a bond's first-order linear price sensitivity to parallel shifts in yield to maturity. Because actual bond prices curve upward relative to the tangent approximation, portfolio managers add convexity adjustment to accurately estimate gains and losses under large interest-rate shocks."
+    },
+    {
+      "doc_id": "v36_fin_basel3_lcr_en",
+      "domain": "finance",
+      "language": "en",
+      "source": "basel3_lcr_liquidity.md",
+      "text": "The Basel III Liquidity Coverage Ratio (LCR) requires banks to hold a stock of unencumbered High-Quality Liquid Assets (HQLA) sufficient to cover at least 100 percent of projected total net cash outflows over a 30-calendar-day acute liquidity stress scenario."
+    },
+    {
+      "doc_id": "v36_fin_basel3_nsfr_distractor_en",
+      "domain": "finance",
+      "language": "en",
+      "source": "basel3_nsfr_funding.md",
+      "text": "The Basel III Net Stable Funding Ratio (NSFR) complements short-term liquidity rules by requiring banks to maintain Available Stable Funding (ASF) at least equal to Required Stable Funding (RSF) over a one-year horizon, curbing over-reliance on volatile wholesale funding."
+    },
+    {
+      "doc_id": "v36_ctr_nda_trade_secret",
+      "domain": "bilingual_contracts",
+      "language": "vi",
+      "source": "hop_dong_bao_mat_va_khong_loi_keo.md",
+      "text": "Điều khoản bảo vệ bí mật kinh doanh và không lôi kéo nhân sự quy định bên nhận thông tin không được tuyển dụng trực tiếp hoặc gián tiếp nhân viên chủ chốt của bên tiết lộ trong thời gian 24 tháng kể từ ngày chấm dứt hợp đồng. Hành vi cố ý tiết lộ bí mật kinh doanh phải bồi thường toàn bộ thiệt hại thực tế phát sinh mà không áp dụng mức trần trách nhiệm."
+    },
+    {
+      "doc_id": "v36_ctr_arbitration_viac",
+      "domain": "bilingual_contracts",
+      "language": "vi",
+      "source": "dieu_khoan_trong_tai_viac.md",
+      "text": "Mọi tranh chấp phát sinh từ hoặc liên quan đến hợp đồng thương mại này sẽ được giải quyết chung thẩm tại Trung tâm Trọng tài Quốc tế Việt Nam (VIAC) theo Quy tắc tố tụng trọng tài của trung tâm. Hội đồng trọng tài gồm 03 trọng tài viên, địa điểm trọng tài đặt tại Thành phố Hồ Chí Minh và ngôn ngữ trọng tài là tiếng Anh."
+    },
+    {
+      "doc_id": "v36_ctr_escrow_acceptance",
+      "domain": "bilingual_contracts",
+      "language": "vi",
+      "source": "dieu_khoan_nghiem_thu_escrow.md",
+      "text": "Sau khi nhà thầu bàn giao bản dựng phần mềm theo từng mốc tiến độ, chủ đầu tư có thời gian kiểm thử chấp nhận người dùng (UAT) là 15 ngày làm việc để phản hồi danh sách lỗi nghiêm trọng. Toàn bộ mã nguồn mới nhất được ký quỹ tại tài khoản bên thứ ba (source code escrow) và tự động giải phóng cho chủ đầu tư nếu nhà thầu phá sản hoặc ngừng hỗ trợ."
+    },
+    {
+      "doc_id": "v36_ctr_force_majeure_en",
+      "domain": "bilingual_contracts",
+      "language": "en",
+      "source": "msa_force_majeure_clause.md",
+      "text": "Neither party shall be liable for delayed performance caused by Force Majeure events including earthquakes, floods, war, or government embargoes. The affected party must deliver written notice within 5 business days of occurrence; if suspension persists continuously for more than 60 calendar days, either party may terminate the agreement without penalty."
+    },
+    {
+      "doc_id": "v36_ctr_indemnity_cap_en",
+      "domain": "bilingual_contracts",
+      "language": "en",
+      "source": "msa_limitation_of_liability.md",
+      "text": "Except for excluded claims, each party's aggregate cumulative liability arising out of this Master Services Agreement shall not exceed the total fees paid or payable during the 12 months preceding the event giving rise to liability. This cap expressly excludes gross negligence, willful misconduct, and third-party intellectual property infringement indemnities."
+    },
+    {
+      "doc_id": "v36_ctr_sla_credits_en",
+      "domain": "bilingual_contracts",
+      "language": "en",
+      "source": "saas_sla_schedule.md",
+      "text": "The cloud vendor guarantees 99.95 percent monthly platform uptime measured across external monitoring probes. Downtime falling between 99.0 and 99.95 percent entitles the customer to a 10 percent monthly service credit, escalating to 25 percent below 99.0 percent. Scheduled maintenance windows announced at least 48 hours in advance are excluded."
+    },
+    {
+      "doc_id": "v36_ctr_nda_residuals_en",
+      "domain": "bilingual_contracts",
+      "language": "en",
+      "source": "mutual_nda_agreement.md",
+      "text": "Confidentiality obligations survive for 3 years after termination of this Mutual NDA, excluding information independently developed without reference to disclosed materials or compelled by valid court order. Upon written request, the receiving party shall return or perform certified destruction of all confidential copies within 14 calendar days."
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "q01_legal_va",
+      "domain": "vi_legal",
+      "category": "vi_accented",
+      "query": "Thời hạn nộp hồ sơ đăng ký biến động và yêu cầu công chứng khi chuyển nhượng quyền sử dụng đất là bao lâu?",
+      "relevant_doc_ids": ["v36_legal_land_transfer"]
+    },
+    {
+      "query_id": "q02_legal_va",
+      "domain": "vi_legal",
+      "category": "vi_accented",
+      "query": "Tỷ lệ cổ phần phổ thông tối thiểu cổ đông sáng lập công ty cổ phần phải đăng ký mua và thời hạn thanh toán 90 ngày",
+      "relevant_doc_ids": ["v36_legal_enterprise_charter"]
+    },
+    {
+      "query_id": "q03_legal_va",
+      "domain": "vi_legal",
+      "category": "vi_accented",
+      "query": "Quy định đổi mới sản phẩm bảo hành khi sửa lỗi từ 3 lần trở lên cho người tiêu dùng",
+      "relevant_doc_ids": ["v36_legal_consumer_warranty"]
+    },
+    {
+      "query_id": "q04_legal_vu",
+      "domain": "vi_legal",
+      "category": "vi_unaccented",
+      "query": "thoi diem lap hoa don dien tu co ma co quan thue khi cung cap dich vu va xu ly sai sot ma so thue",
+      "relevant_doc_ids": ["v36_legal_electronic_invoice"]
+    },
+    {
+      "query_id": "q05_legal_vu",
+      "domain": "vi_legal",
+      "category": "vi_unaccented",
+      "query": "thanh vien cong ty tnhh hai thanh vien phai chao ban phan von gop cho thanh vien con lai truoc khi ban ra ngoai",
+      "relevant_doc_ids": ["v36_legal_llc_distractor"]
+    },
+    {
+      "query_id": "q06_legal_vp",
+      "domain": "vi_legal",
+      "category": "vi_paraphrase",
+      "query": "Mua mảnh đất xong thì có bao nhiêu ngày để sang tên sổ đỏ và phải đóng những khoản thuế phí gì?",
+      "relevant_doc_ids": ["v36_legal_land_transfer"]
+    },
+    {
+      "query_id": "q07_legal_vp",
+      "domain": "vi_legal",
+      "category": "vi_paraphrase",
+      "query": "Thiết bị điện tử mang đi sửa nhiều lần vẫn hư thì cửa hàng có bắt buộc đưa máy khác dùng tạm hoặc hoàn tiền không?",
+      "relevant_doc_ids": ["v36_legal_consumer_warranty"]
+    },
+    {
+      "query_id": "q08_legal_xl_en_vi",
+      "domain": "vi_legal",
+      "category": "cross_lingual_en_vi",
+      "direction": "en_to_vi",
+      "query": "What is the maximum rent exemption period during basic construction for annual land leases inside industrial parks?",
+      "relevant_doc_ids": ["v36_legal_land_lease_distractor"]
+    },
+    {
+      "query_id": "q09_legal_xl_en_vi",
+      "domain": "vi_legal",
+      "category": "cross_lingual_en_vi",
+      "direction": "en_to_vi",
+      "query": "When must a tax-coded electronic invoice be issued for rendered services and how are tax ID errors corrected?",
+      "relevant_doc_ids": ["v36_legal_electronic_invoice"]
+    },
+    {
+      "query_id": "q10_legal_xl_vi_en",
+      "domain": "vi_legal",
+      "category": "cross_lingual_en_vi",
+      "direction": "vi_to_en",
+      "query": "Thời hạn tối đa 72 giờ thông báo cho cơ quan giám sát khi xảy ra sự cố rò rỉ dữ liệu cá nhân theo GDPR",
+      "relevant_doc_ids": ["v36_legal_gdpr_breach_en"]
+    },
+    {
+      "query_id": "q11_legal_xl_vi_en",
+      "domain": "vi_legal",
+      "category": "cross_lingual_en_vi",
+      "direction": "vi_to_en",
+      "query": "Trong điều kiện giao hàng CIF của Incoterms 2020 thì rủi ro hư hỏng hàng hóa chuyển từ người bán sang người mua lúc nào?",
+      "relevant_doc_ids": ["v36_legal_incoterms_cif_en"]
+    },
+    {
+      "query_id": "q12_swe_va",
+      "domain": "software_eng",
+      "category": "vi_accented",
+      "query": "Cách cấu hình cửa sổ ổn định stabilizationWindowSeconds trên Kubernetes HPA để tránh co giãn pod liên tục",
+      "relevant_doc_ids": ["v36_swe_k8s_hpa"]
+    },
+    {
+      "query_id": "q13_swe_va",
+      "domain": "software_eng",
+      "category": "vi_accented",
+      "query": "Cơ chế bầu chọn leader và gói tin heartbeat AppendEntries chống split-brain trong giao thức Raft",
+      "relevant_doc_ids": ["v36_swe_raft_consensus"]
+    },
+    {
+      "query_id": "q14_swe_vu",
+      "domain": "software_eng",
+      "category": "vi_unaccented",
+      "query": "cau hinh minAvailable maxUnavailable trong poddisruptionbudget khi bao tri drain node kubernetes",
+      "relevant_doc_ids": ["v36_swe_k8s_pdb_distractor"]
+    },
+    {
+      "query_id": "q15_swe_vu",
+      "domain": "software_eng",
+      "category": "vi_unaccented",
+      "query": "trien khai canary deployment tu dong rollback khi ty le loi http 5xx vuot nguong 1 phan tram",
+      "relevant_doc_ids": ["v36_swe_cicd_canary"]
+    },
+    {
+      "query_id": "q16_swe_vp",
+      "domain": "software_eng",
+      "category": "vi_paraphrase",
+      "query": "Làm sao truyền quỹ thời gian chờ còn lại giữa các dịch vụ nhỏ để tránh lỗi dây chuyền khi một máy chủ bị treo?",
+      "relevant_doc_ids": ["v36_swe_grpc_deadlines"]
+    },
+    {
+      "query_id": "q17_swe_vp",
+      "domain": "software_eng",
+      "category": "vi_paraphrase",
+      "query": "Phát hành bản cập nhật mới cho 5 phần trăm người dùng rồi tự quay về bản cũ nếu dịch vụ lỗi tăng vọt",
+      "relevant_doc_ids": ["v36_swe_cicd_canary"]
+    },
+    {
+      "query_id": "q18_swe_vp",
+      "domain": "software_eng",
+      "category": "vi_paraphrase",
+      "query": "Giữ cho ứng dụng không bị rớt quá nhiều phiên chạy cùng lúc trong đợt nâng cấp cụm máy chủ định kỳ",
+      "relevant_doc_ids": ["v36_swe_k8s_pdb_distractor"]
+    },
+    {
+      "query_id": "q19_swe_xl_en_vi",
+      "domain": "software_eng",
+      "category": "cross_lingual_en_vi",
+      "direction": "en_to_vi",
+      "query": "How does Raft prevent split-brain and repeated split votes during distributed leader election?",
+      "relevant_doc_ids": ["v36_swe_raft_consensus"]
+    },
+    {
+      "query_id": "q20_swe_xl_en_vi",
+      "domain": "software_eng",
+      "category": "cross_lingual_en_vi",
+      "direction": "en_to_vi",
+      "query": "How does propagating remaining request deadlines across gRPC microservices stop cascading timeouts?",
+      "relevant_doc_ids": ["v36_swe_grpc_deadlines"]
+    },
+    {
+      "query_id": "q21_swe_xl_vi_en",
+      "domain": "software_eng",
+      "category": "cross_lingual_en_vi",
+      "direction": "vi_to_en",
+      "query": "Cơ chế thu hồi dòng dữ liệu chết và nguy cơ tràn số định danh giao dịch khiến PostgreSQL chuyển sang chỉ đọc",
+      "relevant_doc_ids": ["v36_swe_postgres_vacuum_en"]
+    },
+    {
+      "query_id": "q22_swe_xl_vi_en",
+      "domain": "software_eng",
+      "category": "cross_lingual_en_vi",
+      "direction": "vi_to_en",
+      "query": "Cách bảo vệ luồng đăng nhập OAuth 2.0 trên ứng dụng di động khỏi đánh cắp mã ủy quyền bằng code_verifier băm SHA-256",
+      "relevant_doc_ids": ["v36_swe_oauth_pkce_en"]
+    },
+    {
+      "query_id": "q23_fin_va",
+      "domain": "finance",
+      "category": "vi_accented",
+      "query": "Quy định ghi nhận tài sản quyền sử dụng ROU và ngoại lệ hợp đồng ngắn hạn dưới 12 tháng theo IFRS 16",
+      "relevant_doc_ids": ["v36_fin_ifrs16_lease"]
+    },
+    {
+      "query_id": "q24_fin_va",
+      "domain": "finance",
+      "category": "vi_accented",
+      "query": "Ngưỡng tỷ lệ sở hữu xác minh chủ sở hữu hưởng lợi UBO và nghĩa vụ báo cáo giao dịch đáng ngờ STR trong KYC",
+      "relevant_doc_ids": ["v36_fin_aml_kyc"]
+    },
+    {
+      "query_id": "q25_fin_va",
+      "domain": "finance",
+      "category": "vi_accented",
+      "query": "Công cụ hợp đồng kỳ hạn ngoại hối và quyền chọn tiền tệ để phòng ngừa rủi ro tỷ giá USD cho nhà nhập khẩu",
+      "relevant_doc_ids": ["v36_fin_fx_hedging"]
+    },
+    {
+      "query_id": "q26_fin_vu",
+      "domain": "finance",
+      "category": "vi_unaccented",
+      "query": "lap du phong giam gia hang ton kho theo fifo va binh quan gia quyen khi gia tri thuan thap hon gia goc",
+      "relevant_doc_ids": ["v36_fin_inventory_fifo_distractor"]
+    },
+    {
+      "query_id": "q27_fin_vu",
+      "domain": "finance",
+      "category": "vi_unaccented",
+      "query": "xac minh chu so huu huong loi cuoi cung tu 25 phan tram quyen bieu quyet phong chong rua tien",
+      "relevant_doc_ids": ["v36_fin_aml_kyc"]
+    },
+    {
+      "query_id": "q28_fin_vp",
+      "domain": "finance",
+      "category": "vi_paraphrase",
+      "query": "Công ty muốn chốt cố định giá đô la để trả tiền hàng nhập vào vài tháng tới thì nên dùng công cụ tài chính nào?",
+      "relevant_doc_ids": ["v36_fin_fx_hedging"]
+    },
+    {
+      "query_id": "q29_fin_vp",
+      "domain": "finance",
+      "category": "vi_paraphrase",
+      "query": "Khoản thuê văn phòng dài hạn có phải đưa vào tài sản và nợ trên bảng cân đối kế toán không?",
+      "relevant_doc_ids": ["v36_fin_ifrs16_lease"]
+    },
+    {
+      "query_id": "q30_fin_xl_en_vi",
+      "domain": "finance",
+      "category": "cross_lingual_en_vi",
+      "direction": "en_to_vi",
+      "query": "When must a company recognize an inventory write-down allowance under FIFO or weighted-average costing?",
+      "relevant_doc_ids": ["v36_fin_inventory_fifo_distractor"]
+    },
+    {
+      "query_id": "q31_fin_xl_en_vi",
+      "domain": "finance",
+      "category": "cross_lingual_en_vi",
+      "direction": "en_to_vi",
+      "query": "How do banks identify ultimate beneficial owners at the 25 percent threshold and file suspicious transaction reports?",
+      "relevant_doc_ids": ["v36_fin_aml_kyc"]
+    },
+    {
+      "query_id": "q32_fin_xl_vi_en",
+      "domain": "finance",
+      "category": "cross_lingual_en_vi",
+      "direction": "vi_to_en",
+      "query": "Tại sao nhà quản lý trái phiếu cần thêm độ lồi convexity bên cạnh thời lượng hiệu chỉnh khi lãi suất biến động mạnh?",
+      "relevant_doc_ids": ["v36_fin_duration_convexity_en"]
+    },
+    {
+      "query_id": "q33_fin_xl_vi_en",
+      "domain": "finance",
+      "category": "cross_lingual_en_vi",
+      "direction": "vi_to_en",
+      "query": "Tỷ lệ bao phủ thanh khoản ngắn hạn LCR yêu cầu ngân hàng dự trữ tài sản thanh khoản cao đủ chi trả trong bao nhiêu ngày căng thẳng?",
+      "relevant_doc_ids": ["v36_fin_basel3_lcr_en"]
+    },
+    {
+      "query_id": "q34_ctr_va",
+      "domain": "bilingual_contracts",
+      "category": "vi_accented",
+      "query": "Quy định giải quyết tranh chấp bằng hội đồng 3 trọng tài viên tại trung tâm VIAC ở Thành phố Hồ Chí Minh",
+      "relevant_doc_ids": ["v36_ctr_arbitration_viac"]
+    },
+    {
+      "query_id": "q35_ctr_va",
+      "domain": "bilingual_contracts",
+      "category": "vi_accented",
+      "query": "Thời hạn cấm lôi kéo tuyển dụng nhân viên chủ chốt 24 tháng và bồi thường vi phạm bí mật kinh doanh",
+      "relevant_doc_ids": ["v36_ctr_nda_trade_secret"]
+    },
+    {
+      "query_id": "q36_ctr_vu",
+      "domain": "bilingual_contracts",
+      "category": "vi_unaccented",
+      "query": "kiem thu chap nhan nguoi dung uat 15 ngay lam viec va ky quy ma nguon escrow khi nha thau pha san",
+      "relevant_doc_ids": ["v36_ctr_escrow_acceptance"]
+    },
+    {
+      "query_id": "q37_ctr_vu",
+      "domain": "bilingual_contracts",
+      "category": "vi_unaccented",
+      "query": "trong tai thuong mai quoc te viet nam viac hoi dong 3 trong tai vien ngon ngu tieng anh",
+      "relevant_doc_ids": ["v36_ctr_arbitration_viac"]
+    },
+    {
+      "query_id": "q38_ctr_vp",
+      "domain": "bilingual_contracts",
+      "category": "vi_paraphrase",
+      "query": "Nếu công ty viết phần mềm phá sản giữa chừng thì khách hàng có được nhận lại toàn bộ mã nguồn đang gửi bên thứ ba không?",
+      "relevant_doc_ids": ["v36_ctr_escrow_acceptance"]
+    },
+    {
+      "query_id": "q39_ctr_vp",
+      "domain": "bilingual_contracts",
+      "category": "vi_paraphrase",
+      "query": "Đối tác chèo kéo kỹ sư cốt lõi của mình sang làm và làm lộ bí quyết công ty thì phải đền bù thế nào?",
+      "relevant_doc_ids": ["v36_ctr_nda_trade_secret"]
+    },
+    {
+      "query_id": "q40_ctr_vp",
+      "domain": "bilingual_contracts",
+      "category": "vi_paraphrase",
+      "query": "Hai bên bất đồng trong hợp đồng thì mang ra cơ quan phân xử thương mại nào tại Sài Gòn?",
+      "relevant_doc_ids": ["v36_ctr_arbitration_viac"]
+    },
+    {
+      "query_id": "q41_ctr_xl_en_vi",
+      "domain": "bilingual_contracts",
+      "category": "cross_lingual_en_vi",
+      "direction": "en_to_vi",
+      "query": "How many business days are allocated for UAT testing and under what insolvency trigger is escrowed source code released?",
+      "relevant_doc_ids": ["v36_ctr_escrow_acceptance"]
+    },
+    {
+      "query_id": "q42_ctr_xl_en_vi",
+      "domain": "bilingual_contracts",
+      "category": "cross_lingual_en_vi",
+      "direction": "en_to_vi",
+      "query": "Which arbitration institution, panel size, seat, and proceeding language govern contract disputes?",
+      "relevant_doc_ids": ["v36_ctr_arbitration_viac"]
+    },
+    {
+      "query_id": "q43_ctr_xl_vi_en",
+      "domain": "bilingual_contracts",
+      "category": "cross_lingual_en_vi",
+      "direction": "vi_to_en",
+      "query": "Trong điều khoản bất khả kháng Force Majeure phải thông báo bằng văn bản trong mấy ngày và tạm ngừng bao lâu thì được hủy hợp đồng?",
+      "relevant_doc_ids": ["v36_ctr_force_majeure_en"]
+    },
+    {
+      "query_id": "q44_ctr_xl_vi_en",
+      "domain": "bilingual_contracts",
+      "category": "cross_lingual_en_vi",
+      "direction": "vi_to_en",
+      "query": "Mức trần bồi thường trách nhiệm tích lũy 12 tháng phí dịch vụ và những ngoại lệ như sơ suất nghiêm trọng hay xâm phạm sở hữu trí tuệ",
+      "relevant_doc_ids": ["v36_ctr_indemnity_cap_en"]
+    }
+  ]
+}

@@ -8,11 +8,14 @@ from typing import Any
 
 from ..core.schemas import FirewallReport
 from ..firewall.context_firewall import AgentContextFirewall, build_provenance_meta
+from ..kb.workspaces import DEFAULT_WORKSPACE, resolve_workspace_kb_dir
 from .disclosure import DocumentHandleCache, _collect_kb_chunks, load_document
 from .helpers import (
     ResourceNotFoundError,
     _aggregate_firewall_reports,
     _firewall_report_from_metadata,
+    call_chroma_ws,
+    is_real_chroma_manager,
     parse_goldpan_uri,
 )
 from .roots import WorkspaceRootsGuard, is_path_within_dir
@@ -21,19 +24,37 @@ RESOURCE_TEMPLATES: list[dict[str, Any]] = [
     {
         "uriTemplate": "goldpan://kb/{doc_id}",
         "name": "Knowledge Base Document",
-        "description": "Full cleaned Markdown content of an indexed Knowledge Base document with firewall provenance.",
+        "description": "Full cleaned Markdown content of an indexed Knowledge Base document (default workspace) with firewall provenance.",
         "mimeType": "text/markdown",
     },
     {
         "uriTemplate": "goldpan://kb/{doc_id}/outline",
         "name": "Knowledge Base Document Outline",
-        "description": "Cached structural outline, section_ids, legal metadata, and chunk count for a KB document.",
+        "description": "Cached structural outline, section_ids, legal metadata, and chunk count for a default-workspace KB document.",
         "mimeType": "application/json",
     },
     {
         "uriTemplate": "goldpan://kb/{doc_id}/chunk/{index}",
         "name": "Knowledge Base Chunk",
-        "description": "O(1) lookup of a single indexed chunk by 0-based index with breadcrumb and firewall provenance.",
+        "description": "O(1) lookup of a single indexed chunk by 0-based index (default workspace) with breadcrumb and firewall provenance.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "goldpan://kb/{workspace}/{doc_id}",
+        "name": "Workspace Knowledge Base Document",
+        "description": "Full cleaned Markdown content of an indexed KB document scoped to a named workspace.",
+        "mimeType": "text/markdown",
+    },
+    {
+        "uriTemplate": "goldpan://kb/{workspace}/{doc_id}/outline",
+        "name": "Workspace Knowledge Base Document Outline",
+        "description": "Cached structural outline, section_ids, legal metadata, and chunk count for a workspace-scoped KB document.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "goldpan://kb/{workspace}/{doc_id}/chunk/{index}",
+        "name": "Workspace Knowledge Base Chunk",
+        "description": "O(1) lookup of a single indexed chunk by 0-based index within a named workspace.",
         "mimeType": "application/json",
     },
     {
@@ -51,24 +72,38 @@ def get_resource_templates() -> list[dict[str, Any]]:
 
 
 def get_resources(chroma: Any) -> list[dict[str, Any]]:
-    """List concrete resources: all indexed KB documents plus static goldpan://doctor/status."""
-    docs = chroma.get_all_documents()
+    """List concrete resources: indexed KB documents across workspaces plus goldpan://doctor/status."""
+    if is_real_chroma_manager(chroma):
+        workspaces = chroma.list_workspaces()
+    else:
+        list_ws = getattr(chroma, "list_workspaces", None)
+        workspaces = list(list_ws()) if callable(list_ws) else [DEFAULT_WORKSPACE]
+    if DEFAULT_WORKSPACE not in workspaces:
+        workspaces = [DEFAULT_WORKSPACE, *workspaces]
+
     resources: list[dict[str, Any]] = []
-    for doc in docs:
-        doc_id = doc.get("id")
-        if not doc_id:
-            continue
-        resources.append(
-            {
-                "uri": f"goldpan://kb/{doc_id}",
-                "name": doc.get("title", doc_id),
-                "description": (
-                    f"Ingested Markdown document from {doc.get('source', 'local')} "
-                    f"({doc.get('embedding_mode', 'local_onnx')})"
-                ),
-                "mimeType": "text/markdown",
-            }
-        )
+    for ws in workspaces:
+        docs = call_chroma_ws(chroma, "get_all_documents", workspace=ws)
+        for doc in docs:
+            doc_id = doc.get("id")
+            if not doc_id:
+                continue
+            uri = (
+                f"goldpan://kb/{doc_id}"
+                if ws == DEFAULT_WORKSPACE
+                else f"goldpan://kb/{ws}/{doc_id}"
+            )
+            resources.append(
+                {
+                    "uri": uri,
+                    "name": doc.get("title", doc_id),
+                    "description": (
+                        f"Ingested Markdown document from {doc.get('source', 'local')} "
+                        f"({doc.get('embedding_mode', 'local_onnx')}, workspace={ws})"
+                    ),
+                    "mimeType": "text/markdown",
+                }
+            )
     resources.append(
         {
             "uri": "goldpan://doctor/status",
@@ -80,17 +115,36 @@ def get_resources(chroma: Any) -> list[dict[str, Any]]:
     return resources
 
 
-def _find_kb_doc(chroma: Any, doc_id: str) -> dict[str, Any]:
-    for doc in chroma.get_all_documents():
+def _find_kb_doc(
+    chroma: Any, doc_id: str, workspace: str = DEFAULT_WORKSPACE
+) -> dict[str, Any]:
+    for doc in call_chroma_ws(chroma, "get_all_documents", workspace=workspace):
         if doc.get("id") == doc_id:
             return doc
-    raise ResourceNotFoundError(f"Knowledge Base document not found: {doc_id}")
+    raise ResourceNotFoundError(
+        f"Knowledge Base document not found: {doc_id} (workspace={workspace})"
+    )
 
 
 def _lookup_chunk_by_index(
-    chroma: Any, doc_id: str, chunk_index: int
+    chroma: Any,
+    doc_id: str,
+    chunk_index: int,
+    workspace: str = DEFAULT_WORKSPACE,
 ) -> tuple[str | None, str, dict[str, Any], int]:
-    """O(1) lookup of ``{doc_id}_chunk_{chunk_index}`` with metadata fallback."""
+    """Thread-safe O(1) lookup of ``{doc_id}_chunk_{chunk_index}`` with metadata fallback."""
+    if is_real_chroma_manager(chroma) or hasattr(chroma, "get_chunk_by_index"):
+        return call_chroma_ws(
+            chroma,
+            "get_chunk_by_index",
+            doc_id,
+            chunk_index,
+            workspace=workspace,
+        )
+    if workspace != DEFAULT_WORKSPACE:
+        raise TypeError(
+            f"{type(chroma).__name__} does not implement get_chunk_by_index for workspace={workspace!r}."
+        )
     target_id = f"{doc_id}_chunk_{chunk_index}"
     found_id: str | None = None
     found_text = ""
@@ -190,21 +244,25 @@ def read_resource(
         }
 
     chroma = get_chroma()
-    doc_id = route[1]
+    workspace = str(route[1] or DEFAULT_WORKSPACE)
+    doc_id = str(route[2])
+    ws_kb_dir = str(resolve_workspace_kb_dir(kb_dir, workspace))
 
-    # 2. goldpan://kb/{doc_id}
-    if len(route) == 2:
-        doc = _find_kb_doc(chroma, doc_id)
-        chunks, fw_reports, has_fw_meta = _collect_kb_chunks(chroma, doc_id)
+    # 2. goldpan://kb/{doc_id} or goldpan://kb/{workspace}/{doc_id}
+    if len(route) == 3:
+        doc = _find_kb_doc(chroma, doc_id, workspace=workspace)
+        chunks, fw_reports, has_fw_meta = _collect_kb_chunks(
+            chroma, doc_id, workspace=workspace
+        )
         residual_unknowns: list[str] = []
         p = doc.get("physical_file")
-        if p and is_path_within_dir(p, kb_dir) and os.path.exists(p):
+        if p and is_path_within_dir(p, ws_kb_dir) and os.path.exists(p):
             with open(p, encoding="utf-8") as f:
                 text = f.read()
         elif chunks:
             if p:
                 residual_unknowns.append(
-                    "Physical KB file missing or outside active kb_dir; reconstructed from indexed chunks."
+                    "Physical KB file missing or outside active workspace kb_dir; reconstructed from indexed chunks."
                 )
             else:
                 residual_unknowns.append(
@@ -242,12 +300,18 @@ def read_resource(
             out["residual_unknowns"] = residual_unknowns
         return out
 
-    # 3. goldpan://kb/{doc_id}/outline
-    if len(route) == 3 and route[2] == "outline":
+    # 3. goldpan://kb/{doc_id}/outline or goldpan://kb/{workspace}/{doc_id}/outline
+    if len(route) == 4 and route[3] == "outline":
+        kb_ref = (
+            f"kb:{doc_id}"
+            if workspace == DEFAULT_WORKSPACE
+            else f"kb:{workspace}/{doc_id}"
+        )
         try:
             loaded, cache_hit, _ = load_document(
-                f"kb:{doc_id}",
+                kb_ref,
                 firewall_mode="audit",
+                workspace=workspace,
                 cache=cache,
                 roots_guard=roots_guard,
                 kb_dir=kb_dir,
@@ -260,6 +324,7 @@ def read_resource(
                 f"Knowledge Base document not found for URI: {uri}"
             ) from exc
         outline_obj = {
+            "workspace": workspace,
             "document_id": doc_id,
             "handle_id": loaded.handle_id,
             "title": loaded.title,
@@ -279,9 +344,7 @@ def read_resource(
             },
             "residual_unknowns": list(loaded.residual_unknowns),
         }
-        meta_obj = build_provenance_meta(
-            loaded.firewall_report, source=f"goldpan://kb/{doc_id}"
-        )
+        meta_obj = build_provenance_meta(loaded.firewall_report, source=uri)
         return {
             "contents": [
                 {
@@ -293,15 +356,15 @@ def read_resource(
             "_meta": meta_obj,
         }
 
-    # 4. goldpan://kb/{doc_id}/chunk/{index}
-    chunk_index = int(route[3])
-    doc = _find_kb_doc(chroma, doc_id)
+    # 4. goldpan://kb/{doc_id}/chunk/{index} or goldpan://kb/{workspace}/{doc_id}/chunk/{index}
+    chunk_index = int(route[4])
+    doc = _find_kb_doc(chroma, doc_id, workspace=workspace)
     chunk_id, chunk_text, chunk_meta, total_chunks = _lookup_chunk_by_index(
-        chroma, doc_id, chunk_index
+        chroma, doc_id, chunk_index, workspace=workspace
     )
     if chunk_id is None:
         raise ResourceNotFoundError(
-            f"Chunk {chunk_index} not found for KB document '{doc_id}'."
+            f"Chunk {chunk_index} not found for KB document '{doc_id}' (workspace={workspace})."
         )
 
     residual_unknowns = []
@@ -313,6 +376,7 @@ def read_resource(
         )
 
     chunk_payload = {
+        "workspace": workspace,
         "document_id": doc_id,
         "chunk_id": chunk_id,
         "chunk_index": chunk_index,

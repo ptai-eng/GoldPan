@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "goldpan"
-version = "3.5.0"
+version = "3.6.0"
 description = "Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR, Multilingual E5 ONNX + SQLite FTS5 RAG & MCP Server"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -26,7 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 http = ["starlette>=0.38.0", "uvicorn>=0.30.0"]
-kb = ["chromadb>=1.0.0", "onnxruntime>=1.19.0"]
+kb = ["chromadb>=1.0.0", "onnxruntime>=1.19.0", "tokenizers>=0.20.0"]
 web = ["trafilatura>=2.0.0", "playwright>=1.45.0", "youtube-transcript-api>=1.0.0"]
 ocr = ["Pillow>=10.0.0", "pypdfium2>=5.0.0", "rapidocr-onnxruntime>=1.3.0"]
 bench = ["jsonschema>=4.20.0"]

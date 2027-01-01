@@ -1,9 +1,12 @@
 """MCP protocol negotiation, JSON-RPC 2.0 transport, cancellation, logging, and progress plumbing (Tier 0)."""
 
 import json
+import os
 import queue
 import re
+import sys
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, BinaryIO, NamedTuple
@@ -232,6 +235,77 @@ class StdioTransport:
         self._eof_event = threading.Event()
         self._active_framing = "ndjson"
         self._reader_thread: threading.Thread | None = None
+        self._win32_pipe_fd: int | None = None
+        self._win32_pipe_handle: int | None = None
+        self._win32_pipe_buf = bytearray()
+        self._win32_pipe_eof = False
+        self._init_win32_pipe()
+
+    def _init_win32_pipe(self) -> None:
+        """On Windows, detect anonymous/named pipe stdin so reads avoid blocking ReadFile IRPs.
+
+        A synchronous ReadFile parked on fd 0 on Windows can deadlock lazy C-extension DLL loads
+        (e.g. numpy/_multiarray_umath.pyd / OpenBLAS DllMain) until the next message arrives.
+        """
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            import msvcrt
+
+            fd = self._stdin.fileno()
+            handle = msvcrt.get_osfhandle(fd)
+            if ctypes.windll.kernel32.GetFileType(ctypes.c_void_p(handle)) == 3:
+                self._win32_pipe_fd = fd
+                self._win32_pipe_handle = handle
+        except Exception:
+            self._win32_pipe_fd = None
+            self._win32_pipe_handle = None
+
+    def _read_win32_pipe_chunk(self, max_bytes: int = 65536) -> bytes:
+        """Poll PeekNamedPipe and read available bytes without holding a blocking ReadFile IRP."""
+        import ctypes
+        from ctypes import wintypes
+
+        assert self._win32_pipe_fd is not None and self._win32_pipe_handle is not None
+        kernel32 = ctypes.windll.kernel32
+        avail = wintypes.DWORD(0)
+        handle_arg = ctypes.c_void_p(self._win32_pipe_handle)
+        while not self._eof_event.is_set():
+            ok = kernel32.PeekNamedPipe(
+                handle_arg, None, 0, None, ctypes.byref(avail), None
+            )
+            if not ok:
+                self._win32_pipe_eof = True
+                return b""
+            if avail.value > 0:
+                to_read = max(1, min(max_bytes, int(avail.value)))
+                chunk = os.read(self._win32_pipe_fd, to_read)
+                if not chunk:
+                    self._win32_pipe_eof = True
+                return chunk
+            time.sleep(0.005)
+        self._win32_pipe_eof = True
+        return b""
+
+    def _readline(self) -> bytes:
+        if self._win32_pipe_fd is None:
+            return self._stdin.readline()
+        while True:
+            nl = self._win32_pipe_buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._win32_pipe_buf[: nl + 1])
+                del self._win32_pipe_buf[: nl + 1]
+                return line
+            if self._win32_pipe_eof:
+                if self._win32_pipe_buf:
+                    line = bytes(self._win32_pipe_buf)
+                    self._win32_pipe_buf.clear()
+                    return line
+                return b""
+            chunk = self._read_win32_pipe_chunk()
+            if chunk:
+                self._win32_pipe_buf.extend(chunk)
 
     @property
     def active_framing(self) -> str:
@@ -346,14 +420,14 @@ class StdioTransport:
 
     def _drain_headers(self) -> None:
         while True:
-            hdr = self._stdin.readline()
+            hdr = self._readline()
             if not hdr or hdr.strip() == b"":
                 break
 
     def _reader_loop(self) -> None:
         try:
             while True:
-                line = self._stdin.readline()
+                line = self._readline()
                 if not line:
                     break
                 stripped = line.strip()
@@ -443,6 +517,21 @@ class StdioTransport:
     def _read_exact(self, length: int) -> bytes:
         chunks: list[bytes] = []
         remaining = length
+        if self._win32_pipe_fd is not None:
+            while remaining > 0:
+                if self._win32_pipe_buf:
+                    take = min(remaining, len(self._win32_pipe_buf))
+                    chunks.append(bytes(self._win32_pipe_buf[:take]))
+                    del self._win32_pipe_buf[:take]
+                    remaining -= take
+                    continue
+                if self._win32_pipe_eof:
+                    break
+                chunk = self._read_win32_pipe_chunk(remaining)
+                if chunk:
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+            return b"".join(chunks)
         while remaining > 0:
             chunk = self._stdin.read(remaining)
             if not chunk:

@@ -28,6 +28,11 @@ from ..kb.chunker import (
     _RE_PHAN,
     extract_legal_metadata,
 )
+from ..kb.workspaces import (
+    DEFAULT_WORKSPACE,
+    normalize_workspace,
+    resolve_workspace_kb_dir,
+)
 from .helpers import (
     ProgressCallback,
     _aggregate_firewall_reports,
@@ -36,6 +41,8 @@ from .helpers import (
     _firewall_report_from_metadata,
     _is_url,
     _validate_firewall_mode,
+    call_chroma_ws,
+    is_real_chroma_manager,
     parse_goldpan_uri,
     validate_kb_doc_id,
 )
@@ -110,6 +117,7 @@ class CachedDocument:
     stat_mtime_ns: int | None = None
     stat_size: int | None = None
     kb_doc_id: str | None = None
+    kb_workspace: str | None = None
     kb_chunk_count: int | None = None
     kb_physical_mtime_ns: int | None = None
     use_playwright_fallback: bool = True
@@ -189,13 +197,15 @@ class DocumentHandleCache:
             if prev is not None:
                 self._total_bytes -= prev[1]
 
-    def invalidate_kb(self, doc_id: str) -> int:
+    def invalidate_kb(self, doc_id: str, workspace: str = DEFAULT_WORKSPACE) -> int:
+        ws = normalize_workspace(workspace)
         removed = 0
         with self._lock:
             keys = [
                 hid
                 for hid, (entry, _) in self._entries.items()
                 if entry.kb_doc_id == doc_id
+                and (entry.kb_workspace or DEFAULT_WORKSPACE) == ws
             ]
             for hid in keys:
                 _, sz = self._entries.pop(hid)
@@ -395,17 +405,44 @@ def _decode_cursor(token: str) -> dict[str, Any]:
     return data
 
 
-def _extract_kb_doc_id(source: str) -> str | None:
+def _extract_kb_target(
+    source: str, explicit_workspace: str | None = None
+) -> tuple[str, str] | None:
+    """Extract ``(workspace, doc_id)`` from ``kb:`` or ``goldpan://kb/`` sources.
+
+    Raises ``ValueError`` when an explicit ``workspace`` argument conflicts with the URI's
+    embedded workspace.
+    """
+    uri_ws: str | None = None
+    doc_id: str | None = None
     if source.startswith("kb:"):
-        return validate_kb_doc_id(source[3:])
-    if source.startswith("goldpan://"):
+        rest = source[3:]
+        if "/" in rest:
+            ws_part, doc_part = rest.split("/", 1)
+            uri_ws = normalize_workspace(ws_part)
+            doc_id = validate_kb_doc_id(doc_part)
+        else:
+            doc_id = validate_kb_doc_id(rest)
+    elif source.startswith("goldpan://"):
         route = parse_goldpan_uri(source)
-        if len(route) == 2 and route[0] == "kb":
-            return route[1]
-        raise ValueError(
-            f"Only canonical 'goldpan://kb/<doc_id>' URIs are accepted as document sources: {source!r}"
-        )
-    return None
+        if len(route) == 3 and route[0] == "kb":
+            uri_ws = route[1]
+            doc_id = str(route[2])
+        else:
+            raise ValueError(
+                f"Only canonical 'goldpan://kb/<doc_id>' or 'goldpan://kb/<workspace>/<doc_id>' URIs are accepted as document sources: {source!r}"
+            )
+    else:
+        return None
+
+    if uri_ws is not None and explicit_workspace is not None:
+        exp_ws = normalize_workspace(explicit_workspace)
+        if exp_ws != uri_ws:
+            raise ValueError(
+                f"Conflicting workspace: source specifies {uri_ws!r} but workspace argument is {exp_ws!r}."
+            )
+    eff_ws = uri_ws if uri_ws is not None else normalize_workspace(explicit_workspace)
+    return eff_ws, doc_id
 
 
 def _build_joined_pages(
@@ -425,10 +462,33 @@ def _build_joined_pages(
     return "".join(parts), spans
 
 
-def _collect_kb_chunks(chroma: Any, doc_id: str) -> tuple[list[tuple[int, str, dict[str, Any]]], list[FirewallReport], bool]:
+def _collect_kb_chunks(
+    chroma: Any,
+    doc_id: str,
+    workspace: str = DEFAULT_WORKSPACE,
+) -> tuple[list[tuple[int, str, dict[str, Any]]], list[FirewallReport], bool]:
     chunks: list[tuple[int, str, dict[str, Any]]] = []
     fw_reports: list[FirewallReport] = []
     has_fw_meta = False
+
+    if is_real_chroma_manager(chroma) or hasattr(chroma, "get_document_chunks"):
+        raw_chunks = call_chroma_ws(
+            chroma, "get_document_chunks", doc_id, workspace=workspace
+        )
+        for c_idx, body, meta in raw_chunks:
+            m = dict(meta or {})
+            chunks.append((int(c_idx), str(body or ""), m))
+            rep, present = _firewall_report_from_metadata(m)
+            if present and rep is not None:
+                has_fw_meta = True
+                fw_reports.append(rep)
+        chunks.sort(key=lambda item: item[0])
+        return chunks, fw_reports, has_fw_meta
+
+    if workspace != DEFAULT_WORKSPACE:
+        raise TypeError(
+            f"{type(chroma).__name__} does not implement get_document_chunks for workspace={workspace!r}."
+        )
     for col in (
         chroma.local_collection,
         chroma.gemini_collection,
@@ -463,32 +523,37 @@ def _collect_kb_chunks(chroma: Any, doc_id: str) -> tuple[list[tuple[int, str, d
 def _load_kb_document(
     doc_id: str,
     *,
+    workspace: str = DEFAULT_WORKSPACE,
     kb_dir: str,
     get_chroma: Callable[[], Any],
     firewall_mode: str,
 ) -> CachedDocument:
+    ws = normalize_workspace(workspace)
+    ws_kb_dir = str(resolve_workspace_kb_dir(kb_dir, ws))
     chroma = get_chroma()
     matched_doc: dict[str, Any] | None = None
-    for d in chroma.get_all_documents():
+    for d in call_chroma_ws(chroma, "get_all_documents", workspace=ws):
         if d.get("id") == doc_id:
             matched_doc = d
             break
     if matched_doc is None:
-        raise FileNotFoundError(f"Knowledge Base document not found: {doc_id}")
+        raise FileNotFoundError(
+            f"Knowledge Base document not found: {doc_id} (workspace={ws})"
+        )
 
-    chunks, fw_reports, has_fw_meta = _collect_kb_chunks(chroma, doc_id)
+    chunks, fw_reports, has_fw_meta = _collect_kb_chunks(chroma, doc_id, workspace=ws)
     residual_unknowns: list[str] = []
     physical_path = matched_doc.get("physical_file")
     phys_mtime_ns: int | None = None
     text = ""
-    if physical_path and is_path_within_dir(physical_path, kb_dir) and os.path.exists(physical_path):
+    if physical_path and is_path_within_dir(physical_path, ws_kb_dir) and os.path.exists(physical_path):
         st = os.stat(physical_path)
         phys_mtime_ns = st.st_mtime_ns
         text = _read_text_with_fallback(physical_path).replace("\r\n", "\n")
     else:
         if physical_path:
             residual_unknowns.append(
-                "Physical KB file missing or outside active kb_dir; reconstructed from indexed chunks."
+                "Physical KB file missing or outside active workspace kb_dir; reconstructed from indexed chunks."
             )
         else:
             residual_unknowns.append(
@@ -505,10 +570,11 @@ def _load_kb_document(
         text, prior_report=stored_rep
     )
     sections = extract_outline_sections(clean_text)
-    handle_id = _make_handle_id("kb", doc_id, phys_mtime_ns, len(chunks), firewall_mode)
+    handle_id = _make_handle_id("kb", ws, doc_id, phys_mtime_ns, len(chunks), firewall_mode)
+    kb_source = f"kb:{doc_id}" if ws == DEFAULT_WORKSPACE else f"kb:{ws}/{doc_id}"
     return CachedDocument(
         handle_id=handle_id,
-        source=f"kb:{doc_id}",
+        source=kb_source,
         source_kind="kb",
         source_type="kb",
         title=str(matched_doc.get("title") or doc_id),
@@ -518,6 +584,7 @@ def _load_kb_document(
         legal_metadata=extract_legal_metadata(clean_text),
         sections=sections,
         kb_doc_id=doc_id,
+        kb_workspace=ws,
         kb_chunk_count=len(chunks),
         kb_physical_mtime_ns=phys_mtime_ns,
         created_at=time.monotonic(),
@@ -530,6 +597,7 @@ def load_document(
     source: str,
     *,
     firewall_mode: str = "sanitize",
+    workspace: str | None = None,
     use_playwright_fallback: bool = True,
     enable_ocr: bool = True,
     cache: DocumentHandleCache,
@@ -548,11 +616,16 @@ def load_document(
 
     advisory_warnings: list[str] = []
 
-    # 1. KB source (`kb:<doc_id>` or `goldpan://kb/<doc_id>`)
-    kb_doc_id = _extract_kb_doc_id(src)
-    if kb_doc_id is not None:
+    # 1. KB source (`kb:<doc_id>`, `kb:<ws>/<doc_id>`, or `goldpan://kb/...`)
+    kb_target = _extract_kb_target(src, explicit_workspace=workspace)
+    if kb_target is not None:
+        kb_ws, kb_doc_id = kb_target
         doc = _load_kb_document(
-            kb_doc_id, kb_dir=kb_dir, get_chroma=get_chroma, firewall_mode=mode
+            kb_doc_id,
+            workspace=kb_ws,
+            kb_dir=kb_dir,
+            get_chroma=get_chroma,
+            firewall_mode=mode,
         )
         cached = cache.get(doc.handle_id)
         if cached is not None:
@@ -825,10 +898,13 @@ def handle_inspect_outline(
     enable_ocr = bool(arguments.get("enable_ocr", True))
     max_sections = max(1, min(200, int(arguments.get("max_sections", 40))))
     max_depth = max(1, min(6, int(arguments.get("max_depth", 4))))
+    raw_ws = arguments.get("workspace")
+    workspace = normalize_workspace(raw_ws) if raw_ws is not None else None
 
     doc, cache_hit, advisory_warnings = load_document(
         source,
         firewall_mode=firewall_mode,
+        workspace=workspace,
         use_playwright_fallback=use_pw,
         enable_ocr=enable_ocr,
         cache=cache,
@@ -919,6 +995,8 @@ def handle_read_slice(
     page_range_arg = arguments.get("page_range")
     use_pw = bool(arguments.get("use_playwright_fallback", True))
     enable_ocr = bool(arguments.get("enable_ocr", True))
+    raw_ws = arguments.get("workspace")
+    workspace = normalize_workspace(raw_ws) if raw_ws is not None else None
 
     doc: CachedDocument | None = None
     cache_hit = False
@@ -932,6 +1010,15 @@ def handle_read_slice(
                 cache=cache,
                 roots_guard=roots_guard,
             )
+            if (
+                workspace is not None
+                and doc.source_kind == "kb"
+                and (doc.kb_workspace or DEFAULT_WORKSPACE) != workspace
+            ):
+                raise ValueError(
+                    f"Handle {handle_id!r} belongs to workspace {(doc.kb_workspace or DEFAULT_WORKSPACE)!r}, "
+                    f"not {workspace!r}."
+                )
             cache_hit = True
         except (ValueError, FileNotFoundError):
             if not source:
@@ -942,6 +1029,7 @@ def handle_read_slice(
         doc, cache_hit, advisory_warnings = load_document(
             source,
             firewall_mode=firewall_mode,
+            workspace=workspace,
             use_playwright_fallback=use_pw,
             enable_ocr=enable_ocr,
             cache=cache,

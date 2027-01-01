@@ -48,8 +48,8 @@ class _FakeLocalEF:
     def name(self) -> str:
         return "fake-e5-384"
 
-    def __call__(self, texts: list[str]) -> list[list[float]]:
-        return [_det_vec(t, 384) for t in texts]
+    def __call__(self, input: list[str]) -> list[list[float]]:  # noqa: A002
+        return [_det_vec(t, 384) for t in input]
 
     def embed_query(self, text: str) -> list[float]:
         return _det_vec(f"query:{text}", 384)
@@ -170,11 +170,12 @@ class TestToolsCatalogAndSchemas:
     def test_eleven_tools_annotations_and_valid_schemas(self, tmp_path: Path) -> None:
         server = _make_server(tmp_path)
         tools = server.get_tools()
-        assert len(tools) == 14
+        assert len(tools) == 15
         names = [t["name"] for t in tools]
-        assert len(set(names)) == 14
+        assert len(set(names)) == 15
         assert "goldpan_inspect_outline" in names
         assert "goldpan_read_slice" in names
+        assert "goldpan_models_status" in names
 
         by_name = {t["name"]: t for t in tools}
         for tool in tools:
@@ -320,8 +321,11 @@ class TestResourceTemplates:
             "goldpan://kb/{doc_id}",
             "goldpan://kb/{doc_id}/outline",
             "goldpan://kb/{doc_id}/chunk/{index}",
+            "goldpan://kb/{workspace}/{doc_id}",
+            "goldpan://kb/{workspace}/{doc_id}/outline",
+            "goldpan://kb/{workspace}/{doc_id}/chunk/{index}",
             "goldpan://doctor/status",
-        }.issubset(uris)
+        } == uris
 
         ing = server.call_tool(
             "goldpan_kb_ingest",
@@ -329,11 +333,24 @@ class TestResourceTemplates:
         )["structuredContent"]
         doc_id = ing["document_id"]
 
+        ing_ws = server.call_tool(
+            "goldpan_kb_ingest",
+            {
+                "markdown": "# Doc Alpha\n\n## Sec 1\nWorkspace alpha content.",
+                "title": "Doc Alpha",
+                "workspace": "alpha",
+            },
+        )["structuredContent"]
+        ws_doc_id = ing_ws["document_id"]
+
         for uri in (
             "goldpan://doctor/status",
             f"goldpan://kb/{doc_id}",
             f"goldpan://kb/{doc_id}/outline",
             f"goldpan://kb/{doc_id}/chunk/0",
+            f"goldpan://kb/alpha/{ws_doc_id}",
+            f"goldpan://kb/alpha/{ws_doc_id}/outline",
+            f"goldpan://kb/alpha/{ws_doc_id}/chunk/0",
         ):
             r = server.handle_request(
                 {
@@ -352,6 +369,10 @@ class TestResourceTemplates:
             "goldpan://etc/passwd",
             "goldpan://kb/../secret",
             "goldpan://kb/%2e%2e/secret",
+            "goldpan://kb/alpha/../secret",
+            "goldpan://kb/CON/doc1",
+            "goldpan://kb/outline/doc1",
+            "goldpan://kb/alpha/outline",
             "goldpan://kb/doc1?x=1",
             "goldpan://kb/doc1#frag",
             "goldpan://kb/doc1/chunk/abc",

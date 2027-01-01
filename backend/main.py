@@ -11,6 +11,7 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from goldpan import __version__
 from goldpan.core.exceptions import PromptInjectionBlockedError
+from goldpan.core.paths import resolve_default_kb_dir
 from goldpan.core.pipeline import GoldPanPipeline
 from goldpan.core.schemas import FirewallReport
 from goldpan.extractors.liteparse_wrapper import LiteParseExtractor
@@ -25,6 +26,8 @@ from goldpan.firewall.context_firewall import (
 from goldpan.formatters.markdown_formatter import AIFriendlyMarkdownFormatter
 from goldpan.kb.chroma_manager import ChromaManager, compute_document_id
 from goldpan.kb.onnx_embedder import collect_doctor_diagnostics
+from goldpan.kb.workspaces import normalize_workspace, resolve_workspace_kb_dir
+from goldpan.mcp.roots import is_path_within_dir
 from google import genai
 from pydantic import BaseModel
 
@@ -69,16 +72,28 @@ class IngestRequest(BaseModel):
     metadata: dict
     prefer_local: bool = False
     firewall_mode: str = "sanitize"
+    workspace: str = "default"
 
 
 class SearchRequest(BaseModel):
     query: str
     n_results: int = 4
+    workspace: str = "default"
+    rerank: bool = False
 
 
 class ChatRequest(BaseModel):
     message: str
     history: list = []
+    workspace: str = "default"
+    rerank: bool = False
+
+
+def _norm_ws_or_400(raw: str | None) -> str:
+    try:
+        return normalize_workspace(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _aggregate_firewall_from_hits(hits: list[dict]) -> FirewallReport:
@@ -173,6 +188,7 @@ def ingest_document(req: IngestRequest, x_gemini_api_key: str | None = Header(No
             detail=f"Invalid firewall_mode: {req.firewall_mode!r}. Expected one of {VALID_FIREWALL_MODES}.",
         )
 
+    workspace = _norm_ws_or_400(req.workspace)
     try:
         clean_markdown, fw_report = AgentContextFirewall(mode=fw_mode).process_text(
             req.markdown
@@ -192,9 +208,7 @@ def ingest_document(req: IngestRequest, x_gemini_api_key: str | None = Header(No
         meta["firewall_is_suspicious"] = bool(fw_report.is_suspicious)
         meta["firewall_signals"] = ",".join(fw_report.signals)
 
-        kb_dir = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "KB"
-        )
+        kb_dir = str(resolve_workspace_kb_dir(resolve_default_kb_dir(), workspace))
         os.makedirs(kb_dir, exist_ok=True)
 
         safe_stem = (
@@ -215,9 +229,11 @@ def ingest_document(req: IngestRequest, x_gemini_api_key: str | None = Header(No
             metadata=meta,
             api_key=x_gemini_api_key,
             prefer_local=req.prefer_local,
+            workspace=workspace,
         )
         return {
             "status": "success",
+            "workspace": workspace,
             "document_id": doc_id,
             "physical_file": physical_path,
             "embedding_mode": embedding_mode,
@@ -239,44 +255,64 @@ def ingest_document(req: IngestRequest, x_gemini_api_key: str | None = Header(No
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.delete("/api/kb/documents/{document_id}")
-def delete_document(document_id: str):
+@app.get("/api/kb/workspaces")
+def list_kb_workspaces():
     try:
-        all_docs = chroma_manager.get_all_documents()
+        return {"workspaces": chroma_manager.list_workspaces()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.delete("/api/kb/documents/{document_id}")
+def delete_document(document_id: str, workspace: str = "default"):
+    ws = _norm_ws_or_400(workspace)
+    ws_kb_dir = str(resolve_workspace_kb_dir(resolve_default_kb_dir(), ws))
+    try:
+        all_docs = chroma_manager.get_all_documents(workspace=ws)
         for doc in all_docs:
             if doc.get("id") == document_id and doc.get("physical_file"):
                 p = doc["physical_file"]
-                if os.path.exists(p):
+                if is_path_within_dir(p, ws_kb_dir) and os.path.exists(p):
                     os.remove(p)
                 break
-        chroma_manager.delete_document(document_id)
-        return {"status": "success"}
+        chroma_manager.delete_document(document_id, workspace=ws)
+        return {"status": "success", "workspace": ws}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/kb/documents")
-def get_documents():
+def get_documents(workspace: str = "default"):
+    ws = _norm_ws_or_400(workspace)
     try:
-        docs = chroma_manager.get_all_documents()
+        docs = chroma_manager.get_all_documents(workspace=ws)
         mig = chroma_manager.check_migration_status()
-        return {"documents": docs, "migration_status": mig}
+        return {
+            "workspace": ws,
+            "available_workspaces": chroma_manager.list_workspaces(),
+            "documents": docs,
+            "migration_status": mig,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/kb/reindex")
-def reindex_kb():
+def reindex_kb(workspace: str = "default"):
+    ws = _norm_ws_or_400(workspace)
     try:
-        return chroma_manager.reindex_from_kb_dir()
+        return chroma_manager.reindex_from_kb_dir(workspace=ws)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/kb/audit")
-def audit_kb():
+def audit_kb(workspace: str = "default", all_workspaces: bool = False):
+    ws = _norm_ws_or_400(workspace)
     try:
-        return chroma_manager.audit_kb()
+        return chroma_manager.audit_kb(workspace=ws, all_workspaces=all_workspaces)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -294,10 +330,16 @@ def search_kb(req: SearchRequest, x_gemini_api_key: str | None = Header(None)):
     if not req.query or not req.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
+    ws = _norm_ws_or_400(req.workspace)
     n_results = max(1, min(20, int(req.n_results)))
     try:
-        hits = chroma_manager.search_with_citations(
-            req.query, n_results=n_results, api_key=x_gemini_api_key
+        hits, diagnostics = chroma_manager.search_with_diagnostics(
+            req.query,
+            n_results=n_results,
+            api_key=x_gemini_api_key,
+            workspace=ws,
+            rerank=req.rerank,
+            rerank_top_n=20,
         )
         citations = [
             {
@@ -307,12 +349,39 @@ def search_kb(req: SearchRequest, x_gemini_api_key: str | None = Header(None)):
             }
             for h in hits
         ]
+        residual_unknowns: list[str] = []
+        emb_backend = str(
+            diagnostics.get("embedding_backend")
+            or getattr(chroma_manager, "local_embedding_backend", "deterministic_fallback")
+        )
+        if emb_backend == "deterministic_fallback":
+            residual_unknowns.append(
+                "Local embedder is using deterministic_fallback instead of ONNX weights; run `goldpan models pull` for full semantic search."
+            )
+        if req.rerank and not diagnostics.get("reranker_applied"):
+            residual_unknowns.append(
+                diagnostics.get("reranker_warning")
+                or f"Reranker unavailable ({diagnostics.get('reranker_backend')}); returned Stage-1 RRF order."
+            )
+        if diagnostics.get("index_backend_mismatch") and diagnostics.get(
+            "index_backend_mismatch_warning"
+        ):
+            residual_unknowns.append(str(diagnostics["index_backend_mismatch_warning"]))
         fw_report = _aggregate_firewall_from_hits(hits)
         return {
+            "workspace": ws,
             "query": req.query,
             "results_count": len(hits),
             "results": hits,
             "citations": citations,
+            "coverage": {
+                "completeness": "partial" if residual_unknowns else "complete",
+                "workspace": ws,
+                "embedding_backend": diagnostics.get("embedding_backend"),
+                "reranker_applied": bool(diagnostics.get("reranker_applied", False)),
+                "reranker_backend": diagnostics.get("reranker_backend"),
+            },
+            "residual_unknowns": residual_unknowns,
             "_meta": build_provenance_meta(fw_report, source="goldpan_kb"),
         }
     except HTTPException:
@@ -326,9 +395,15 @@ def chat_with_kb(req: ChatRequest, x_gemini_api_key: str | None = Header(None)):
     if not req.message or not req.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
+    ws = _norm_ws_or_400(req.workspace)
     try:
         hits = chroma_manager.search_with_citations(
-            req.message, n_results=4, api_key=x_gemini_api_key
+            req.message,
+            n_results=4,
+            api_key=x_gemini_api_key,
+            workspace=ws,
+            rerank=req.rerank,
+            rerank_top_n=20,
         )
         relevant_chunks = [h["text"] for h in hits]
         citations = [
