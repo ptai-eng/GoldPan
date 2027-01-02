@@ -1,26 +1,296 @@
-name: Publish to PyPI
+name: Publish to PyPI & GitHub Release
 
 on:
   workflow_dispatch:
+    inputs:
+      sync_github_release:
+        description: "Attach exact PyPI wheel, sdist, and SHA256SUMS.txt to GitHub Release for this tag"
+        type: boolean
+        default: true
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-and-publish:
+  build:
     runs-on: ubuntu-latest
-    environment: pypi
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.verify-version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Install build & twine
-        run: python -m pip install --upgrade build twine
+
+      - name: Verify tag and version consistency
+        id: verify-version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          ref_type = os.environ.get("REF_TYPE", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          if ref_type != "tag":
+              raise SystemExit(
+                  f"Refusing to publish from ref_type={ref_type!r} (ref={ref_name!r}); dispatch from a release tag vX.Y.Z."
+              )
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([a-z0-9.\-+]*)?", ref_name):
+              raise SystemExit(
+                  f"Tag {ref_name!r} does not match ^v[0-9]+\\.[0-9]+\\.[0-9]+([a-z0-9.\\-+]*)?$."
+              )
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          project = pyproject.get("project", {})
+          pkg_name = project.get("name")
+          if pkg_name != "goldpan-ai":
+              raise SystemExit(f"Unexpected [project].name in pyproject.toml: {pkg_name!r}")
+          pyproject_ver = project.get("version")
+          if not isinstance(pyproject_ver, str) or not pyproject_ver:
+              raise SystemExit("Missing or invalid [project].version in pyproject.toml")
+
+          init_path = pathlib.Path("backend/goldpan/__init__.py")
+          init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+          init_versions = [
+              node.value.value
+              for node in init_tree.body
+              if isinstance(node, ast.Assign)
+              and len(node.targets) == 1
+              and isinstance(node.targets[0], ast.Name)
+              and node.targets[0].id == "__version__"
+              and isinstance(node.value, ast.Constant)
+              and isinstance(node.value.value, str)
+          ]
+          if len(init_versions) != 1:
+              raise SystemExit(f"Expected exactly 1 __version__ string in {init_path}, found {init_versions!r}")
+          init_ver = init_versions[0]
+
+          if pyproject_ver != init_ver:
+              raise SystemExit(
+                  f"Version mismatch: pyproject.toml={pyproject_ver!r} vs {init_path}={init_ver!r}"
+              )
+          if f"v{pyproject_ver}" != ref_name:
+              raise SystemExit(
+                  f"Tag/version mismatch: tag={ref_name!r} vs expected='v{pyproject_ver}'"
+              )
+
+          github_output = os.environ["GITHUB_OUTPUT"]
+          with open(github_output, "a", encoding="utf-8") as fh:
+              fh.write(f"version={pyproject_ver}\n")
+          print(f"Verified tag {ref_name} matches pyproject.toml and {init_path} ({pyproject_ver}).")
+          PY
+
+      - name: Install build and twine
+        shell: bash
+        run: python -m pip install --upgrade pip build twine
+
       - name: Build sdist and wheel
+        shell: bash
         run: python -m build --sdist --wheel
-      - name: Validate distributions
+
+      - name: Validate distributions with twine
+        shell: bash
         run: twine check dist/*
+
+      - name: Verify dist contents and wheel metadata
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.verify-version.outputs.version }}
+        run: |
+          python - <<'PY'
+          import email.parser
+          import os
+          import pathlib
+          import re
+          import zipfile
+          from packaging.version import Version
+
+          expected_ver = os.environ["EXPECTED_VERSION"]
+          norm_ver = str(Version(expected_ver))
+
+          dist_dir = pathlib.Path("dist")
+          entries = sorted(dist_dir.iterdir())
+          if not all(p.is_file() and not p.is_symlink() for p in entries):
+              raise SystemExit(f"Unexpected non-regular entry in dist/: {[p.name for p in entries]}")
+
+          expected_wheel = f"goldpan_ai-{norm_ver}-py3-none-any.whl"
+          expected_sdist = f"goldpan_ai-{norm_ver}.tar.gz"
+          actual_names = {p.name for p in entries}
+          if actual_names != {expected_wheel, expected_sdist}:
+              raise SystemExit(
+                  f"Expected exactly {{{expected_wheel!r}, {expected_sdist!r}}} in dist/, got {sorted(actual_names)}"
+              )
+
+          wheel_path = dist_dir / expected_wheel
+          with zipfile.ZipFile(wheel_path) as zf:
+              meta_entries = [
+                  name for name in zf.namelist()
+                  if re.fullmatch(r"[^/]+\.dist-info/METADATA", name)
+              ]
+              if len(meta_entries) != 1:
+                  raise SystemExit(f"Expected 1 dist-info/METADATA in {wheel_path.name}, got {meta_entries!r}")
+              raw_meta = zf.read(meta_entries[0]).decode("utf-8")
+
+          msg = email.parser.Parser().parsestr(raw_meta)
+          checks = {
+              "Name": msg.get("Name") == "goldpan-ai",
+              "Version": msg.get("Version") == norm_ver,
+              "License-Expression": msg.get("License-Expression") == "MIT",
+              "License-File": "LICENSE" in msg.get_all("License-File", []),
+          }
+          failed = [key for key, ok in checks.items() if not ok]
+          if failed:
+              raise SystemExit(f"Wheel METADATA checks failed for {failed}: {raw_meta}")
+
+          print(f"Verified dist/ ({expected_wheel}, {expected_sdist}) and wheel METADATA.")
+          PY
+
+      - name: Upload release distributions
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dists
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release distributions
+        uses: actions/download-artifact@v7
+        with:
+          name: release-dists
+          path: dist
+
+      - name: Verify dist contains only wheel and sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          all_entries=(dist/* dist/.[!.]* dist/..?*)
+          files=()
+          for entry in "${all_entries[@]}"; do
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+              files+=("$entry")
+            fi
+          done
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+
+          echo "dist/ contents:"
+          ls -la dist/
+
+          if [ "${#files[@]}" -ne 2 ] || [ "${#wheels[@]}" -ne 1 ] || [ "${#sdists[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 2 files (1 .whl and 1 .tar.gz) in dist/, found ${#files[@]} total (${#wheels[@]} .whl, ${#sdists[@]} .tar.gz)."
+            exit 1
+          fi
+          if [ -L "${wheels[0]}" ] || [ ! -f "${wheels[0]}" ] || [ -L "${sdists[0]}" ] || [ ! -f "${sdists[0]}" ]; then
+            echo "::error::Expected regular non-symlink wheel and sdist files in dist/."
+            exit 1
+          fi
+
       - name: Publish via Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: [build, publish-pypi]
+    if: ${{ inputs.sync_github_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release distributions
+        uses: actions/download-artifact@v7
+        with:
+          name: release-dists
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          all_entries=(dist/* dist/.[!.]* dist/..?*)
+          files=()
+          for entry in "${all_entries[@]}"; do
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+              files+=("$entry")
+            fi
+          done
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+
+          if [ "${#files[@]}" -ne 2 ] || [ "${#wheels[@]}" -ne 1 ] || [ "${#sdists[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 2 files (1 .whl and 1 .tar.gz) in dist/, found ${#files[@]} total (${#wheels[@]} .whl, ${#sdists[@]} .tar.gz)."
+            exit 1
+          fi
+
+          (cd dist && sha256sum -- "${wheels[0]#dist/}" "${sdists[0]#dist/}") > SHA256SUMS.txt
+          line_count=$(wc -l < SHA256SUMS.txt)
+          if [ "$line_count" -ne 2 ]; then
+            echo "::error::Expected 2 lines in SHA256SUMS.txt, got $line_count."
+            exit 1
+          fi
+          cat SHA256SUMS.txt
+
+      - name: Upload assets and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          if [ "${#wheels[@]}" -ne 1 ] || [ "${#sdists[@]}" -ne 1 ] || [ ! -f SHA256SUMS.txt ]; then
+            echo "::error::Expected 1 .whl, 1 .tar.gz, and SHA256SUMS.txt before uploading release assets."
+            exit 1
+          fi
+
+          err_file=$(mktemp)
+          trap 'rm -f "$err_file"' EXIT
+
+          if is_draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>"$err_file"); then
+            echo "Found existing release $TAG (isDraft=$is_draft); uploading exact PyPI assets..."
+            gh release upload "$TAG" "${wheels[0]}" "${sdists[0]}" SHA256SUMS.txt --clobber
+            if [ "$is_draft" = "true" ]; then
+              echo "Publishing draft release $TAG..."
+              gh release edit "$TAG" --draft=false
+            fi
+          elif grep -qi "release not found" "$err_file"; then
+            echo "No release found for $TAG; creating release..."
+            gh release create "$TAG" "${wheels[0]}" "${sdists[0]}" SHA256SUMS.txt \
+              --verify-tag \
+              --title "GoldPan AI $TAG" \
+              --generate-notes
+          else
+            cat "$err_file" >&2
+            echo "::error::Failed to query GitHub Release for $TAG."
+            exit 1
+          fi
