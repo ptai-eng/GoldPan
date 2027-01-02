@@ -7,7 +7,9 @@ import sys
 from pathlib import Path
 from typing import NoReturn
 
-DIST_NAME: str = "goldpan"
+DIST_NAME: str = "goldpan-ai"
+APP_DIR_NAME: str = "goldpan"
+MCP_SERVER_NAME: str = "goldpan"
 
 
 def _repo_root_if_checkout() -> Path | None:
@@ -36,12 +38,12 @@ def _os_user_data_dir() -> Path:
             if local_app_data
             else Path.home() / "AppData" / "Local"
         )
-        return base / DIST_NAME
+        return base / APP_DIR_NAME
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / DIST_NAME
+        return Path.home() / "Library" / "Application Support" / APP_DIR_NAME
     xdg_data_home = os.environ.get("XDG_DATA_HOME")
     base = Path(xdg_data_home) if xdg_data_home else Path.home() / ".local" / "share"
-    return base / DIST_NAME
+    return base / APP_DIR_NAME
 
 
 def resolve_default_data_dir() -> Path:
@@ -142,5 +144,5 @@ def require_extra(package: str, extra: str, feature: str) -> NoReturn:
     raise RuntimeError(
         f"Optional dependency '{package}' is required for {feature}, but it is not installed. "
         f'Install with: pip install "{DIST_NAME}[{extra}]" '
-        f'or uvx --from "{DIST_NAME}[{extra}]" {DIST_NAME}'
+        f'or uvx --from "{DIST_NAME}[{extra}]" goldpan'
     )

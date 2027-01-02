@@ -110,7 +110,7 @@ jobs:
         run: |
           python - <<'PY'
           import glob, zipfile
-          wheels = glob.glob("dist/goldpan-*.whl")
+          wheels = glob.glob("dist/goldpan_ai-*.whl")
           assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
           with zipfile.ZipFile(wheels[0]) as zf:
               names = set(zf.namelist())
@@ -136,7 +136,7 @@ jobs:
         run: |
           python - <<'PY'
           import glob, json, os, subprocess, tempfile
-          wheel = os.path.abspath(glob.glob("dist/goldpan-*.whl")[0])
+          wheel = os.path.abspath(glob.glob("dist/goldpan_ai-*.whl")[0])
           with tempfile.TemporaryDirectory() as tmp:
               sarif_out = os.path.join(tmp, "out.sarif")
               r_scan = subprocess.run(
@@ -175,7 +175,7 @@ jobs:
               kb_res = parsed[2]["result"]
               assert kb_res["isError"] is True
               kb_err = json.loads(kb_res["content"][0]["text"])["error"]
-              assert "goldpan[kb]" in kb_err and "Traceback" not in kb_err
+              assert "goldpan-ai[kb]" in kb_err and "Traceback" not in kb_err
               ms_res = parsed[3]["result"]
               assert ms_res.get("isError") is not True
               ms_payload = json.loads(ms_res["content"][0]["text"])
@@ -188,7 +188,7 @@ jobs:
         run: |
           python - <<'PY'
           import glob, os, re, subprocess
-          wheel = os.path.abspath(glob.glob("dist/goldpan-*.whl")[0])
+          wheel = os.path.abspath(glob.glob("dist/goldpan_ai-*.whl")[0])
           res = subprocess.run(
               ["uvx", "--from", f"{wheel}[http]", "goldpan", "mcp", "--help"],
               capture_output=True, text=True, check=False,

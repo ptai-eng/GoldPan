@@ -432,7 +432,7 @@ class MultilingualE5EmbeddingFunction:
             return
         if ort is None:
             self._set_fallback_state(
-                "onnxruntime_not_installed: install goldpan[kb] to enable real ONNX embeddings"
+                "onnxruntime_not_installed: install goldpan-ai[kb] to enable real ONNX embeddings"
             )
             return
         try:
@@ -441,7 +441,7 @@ class MultilingualE5EmbeddingFunction:
             _tok_spec = None
         if _tok_spec is None:
             self._set_fallback_state(
-                "tokenizers_not_installed: install goldpan[kb] (tokenizers>=0.20.0) to enable real ONNX embeddings"
+                "tokenizers_not_installed: install goldpan-ai[kb] (tokenizers>=0.20.0) to enable real ONNX embeddings"
             )
             return
 

@@ -11,9 +11,13 @@ from types import SimpleNamespace
 import pytest
 from goldpan.cli import app
 from goldpan.core.paths import (
+    APP_DIR_NAME,
     DIST_NAME,
+    MCP_SERVER_NAME,
+    require_extra,
     resolve_default_chroma_dir,
     resolve_default_kb_dir,
+    resolve_default_models_dir,
 )
 from goldpan.kb.onnx_embedder import _detect_onnxruntime_package_conflicts
 from goldpan.mcp.installer import (
@@ -78,7 +82,7 @@ def test_installer_merge_backup_dry_run_uninstall_and_no_auto_roots(
     assert res["backup_path"] is not None and Path(res["backup_path"]).is_file()
     data = json.loads(cfg.read_text(encoding="utf-8"))
     assert "other" in data["mcpServers"]
-    gp = data["mcpServers"][DIST_NAME]
+    gp = data["mcpServers"][MCP_SERVER_NAME]
     assert gp["env"]["GOLDPAN_ROOTS_MODE"] == "enforce"
 
     # Windsurf HTTP uses serverUrl
@@ -93,7 +97,7 @@ def test_installer_merge_backup_dry_run_uninstall_and_no_auto_roots(
     assert un["removed"] is True
     after = json.loads(cfg.read_text(encoding="utf-8"))
     assert "other" in after["mcpServers"]
-    assert DIST_NAME not in after["mcpServers"]
+    assert MCP_SERVER_NAME not in after["mcpServers"]
 
 
 def test_installer_jsonc_fail_closed(tmp_path: Path) -> None:
@@ -113,6 +117,23 @@ def test_unified_paths_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setenv("GOLDPAN_CHROMA_DIR", str(tmp_path / "override_c"))
     assert resolve_default_chroma_dir() == tmp_path / "override_c"
+
+    # OS user data dir MUST remain "goldpan" (not "goldpan-ai") to preserve pulled models & KB data
+    monkeypatch.delenv("GOLDPAN_MODELS_DIR", raising=False)
+    monkeypatch.delenv("GOLDPAN_MODEL_CACHE", raising=False)
+    monkeypatch.delenv("GOLDPAN_DATA_DIR", raising=False)
+    models_path = resolve_default_models_dir()
+    assert APP_DIR_NAME == "goldpan"
+    assert MCP_SERVER_NAME == "goldpan"
+    assert DIST_NAME == "goldpan-ai"
+    assert models_path.name == "models"
+    assert models_path.parent.name == APP_DIR_NAME
+
+    with pytest.raises(RuntimeError) as exc_info:
+        require_extra("chromadb", "kb", "KB search")
+    msg = str(exc_info.value)
+    assert 'pip install "goldpan-ai[kb]"' in msg
+    assert 'uvx --from "goldpan-ai[kb]" goldpan' in msg
 
 
 def test_cli_multi_file_scan_and_ort_conflict_detection(

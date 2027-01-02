@@ -11,7 +11,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from . import __version__
-from .core.paths import DIST_NAME
+from .core.paths import DIST_NAME, MCP_SERVER_NAME
 
 app = typer.Typer(
     name="goldpan",
@@ -901,7 +901,7 @@ def mcp_install_cmd(
         "--roots-mode",
         help="Optional roots mode ('off', 'advisory', or 'enforce'; defaults to 'enforce' when --allowed-root is set).",
     ),
-    name: str = typer.Option(DIST_NAME, "--name", help="Server entry name in client config."),
+    name: str = typer.Option(MCP_SERVER_NAME, "--name", help="Server entry name in client config."),
     config_path: str | None = typer.Option(
         None, "--config-path", help="Explicit config file path override."
     ),
@@ -947,7 +947,7 @@ def mcp_uninstall_cmd(
         help="Target client: claude-desktop, claude-code, cursor, antigravity, vscode, windsurf.",
     ),
     scope: str = typer.Option("user", "--scope", help="Config scope: 'user' or 'project'."),
-    name: str = typer.Option(DIST_NAME, "--name", help="Server entry name to remove."),
+    name: str = typer.Option(MCP_SERVER_NAME, "--name", help="Server entry name to remove."),
     config_path: str | None = typer.Option(
         None, "--config-path", help="Explicit config file path override."
     ),

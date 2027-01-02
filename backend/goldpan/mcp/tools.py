@@ -715,12 +715,12 @@ def handle_models_status(
         if ort is None:
             emb_backend = "deterministic_fallback"
             residual_unknowns.append(
-                "onnxruntime is not installed; install goldpan[kb] for real ONNX inference."
+                "onnxruntime is not installed; install goldpan-ai[kb] for real ONNX inference."
             )
         elif not tok_installed:
             emb_backend = "deterministic_fallback"
             residual_unknowns.append(
-                "tokenizers is not installed; install goldpan[kb] for real ONNX inference."
+                "tokenizers is not installed; install goldpan-ai[kb] for real ONNX inference."
             )
         else:
             preferred = model_hub.recommended_variants_for_provider(

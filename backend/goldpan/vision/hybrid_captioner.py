@@ -39,7 +39,7 @@ class HybridVisionCaptioner:
         try:
             from PIL import ExifTags, Image
         except ImportError:
-            return f"[Image: {os.path.basename(image_path)} (Install goldpan[ocr] for local image metadata/OCR)]"
+            return f"[Image: {os.path.basename(image_path)} (Install goldpan-ai[ocr] for local image metadata/OCR)]"
         try:
             with Image.open(image_path) as img:
                 width, height = img.size
