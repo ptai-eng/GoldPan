@@ -45,10 +45,47 @@ def _det_vec(text: str, dim: int = 384) -> list[float]:
 
 
 class _FakeLocalEF:
-    def name(self) -> str:
+    @staticmethod
+    def name() -> str:
         return "fake-e5-384"
 
-    def __call__(self, input: list[str]) -> list[list[float]]:  # noqa: A002
+    def is_legacy(self) -> bool:
+        return False
+
+    def default_space(self) -> str:
+        return "l2"
+
+    def supported_spaces(self) -> list[str]:
+        return ["l2", "cosine", "ip"]
+
+    def get_config(self) -> dict[str, Any]:
+        return {"dimension": 384}
+
+    @staticmethod
+    def validate_config(config: dict[str, Any]) -> None:
+        if not isinstance(config, dict):
+            raise ValueError("config must be a dict")
+        if "dimension" in config and type(config["dimension"]) is not int:
+            raise ValueError("dimension must be an int")
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> "_FakeLocalEF":
+        _FakeLocalEF.validate_config(config)
+        return _FakeLocalEF()
+
+    def validate_config_update(
+        self, old_config: dict[str, Any], new_config: dict[str, Any]
+    ) -> None:
+        self.validate_config(old_config)
+        self.validate_config(new_config)
+        if (
+            "dimension" in old_config
+            and "dimension" in new_config
+            and old_config["dimension"] != new_config["dimension"]
+        ):
+            raise ValueError("dimension mismatch")
+
+    def __call__(self, input: list[str]) -> list[list[float]]:
         return [_det_vec(t, 384) for t in input]
 
     def embed_query(self, text: str) -> list[float]:

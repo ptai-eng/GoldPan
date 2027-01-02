@@ -23,6 +23,7 @@ from .ids import compute_document_id
 from .onnx_embedder import (
     LegacyMiniLMEmbeddingFunction,
     MultilingualE5EmbeddingFunction,
+    register_chroma_embedding_functions,
     resolve_default_chroma_dir,
 )
 from .workspaces import (
@@ -393,6 +394,7 @@ class ChromaManager:
         except ImportError:
             require_extra("chromadb", "kb", "Knowledge Base vector storage")
 
+        register_chroma_embedding_functions()
         self.client = chromadb.PersistentClient(path=self.persist_directory)
         self.chunker = HierarchicalBreadcrumbChunker(chunk_size=1000, overlap=150)
 

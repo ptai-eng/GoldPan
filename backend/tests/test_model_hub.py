@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import socket
+import subprocess
+import sys
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -13,9 +17,10 @@ import pytest
 import requests
 from goldpan.cli import app as cli_app
 from goldpan.core.paths import is_legacy_model_cache_env, resolve_default_models_dir
-from goldpan.kb import model_hub
+from goldpan.kb import model_hub, onnx_embedder
 from goldpan.kb.chroma_manager import ChromaManager
 from goldpan.kb.onnx_embedder import (
+    LegacyMiniLMEmbeddingFunction,
     MultilingualE5EmbeddingFunction,
     collect_doctor_diagnostics,
 )
@@ -496,3 +501,208 @@ class TestModelsStatusVerifyCLIAndDoctor:
         assert variant == "int8"
         assert files_map is not None
         assert reason == "ok"
+
+
+class TestChromaEmbeddingFunctionContract:
+    def test_chroma_manager_emits_zero_legacy_ef_deprecation_warnings(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        empty_models = tmp_path / "empty_models"
+        monkeypatch.setenv("GOLDPAN_MODELS_DIR", str(empty_models))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cm_e5 = ChromaManager(
+                persist_dir=str(tmp_path / "chroma_e5"),
+                models_dir=empty_models,
+                force_deterministic=True,
+            )
+            cm_e5.add_document(
+                text="E5 v3 native ChromaDB 1.x embedding function check.",
+                source_name="e5_native",
+            )
+            cm_legacy = ChromaManager(
+                persist_dir=str(tmp_path / "chroma_minilm"),
+                embedding_model="all-MiniLM-L6-v2",
+            )
+            cm_legacy.add_document(
+                text="Legacy MiniLM native ChromaDB 1.x embedding function check.",
+                source_name="minilm_native",
+            )
+
+        legacy_warnings = [
+            w
+            for w in caught
+            if issubclass(w.category, DeprecationWarning)
+            and "legacy embedding function" in str(w.message).lower()
+        ]
+        assert legacy_warnings == []
+
+    def test_chroma_configuration_roundtrip_and_l2_space(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import chromadb
+
+        empty_models = tmp_path / "empty_models"
+        kb_dir = tmp_path / "chroma_roundtrip"
+        monkeypatch.setenv("GOLDPAN_MODELS_DIR", str(empty_models))
+
+        cm = ChromaManager(
+            persist_dir=str(kb_dir),
+            models_dir=empty_models,
+            force_deterministic=True,
+        )
+        cfg = cm.local_ef.get_config()
+        assert cfg["force_deterministic"] is True
+        assert "models_dir" not in cfg
+        assert "cache_dir" not in cfg
+        assert set(cfg.keys()) == {
+            "model_name",
+            "dimension",
+            "active_provider",
+            "precision",
+            "batch_size",
+            "embedding_backend",
+            "loaded_variant",
+            "force_deterministic",
+        }
+
+        def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("Eager ORT/provider probing during build_from_config")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(onnx_embedder, "select_onnx_providers", _forbid)
+            mp.setattr(onnx_embedder, "resolve_default_models_dir", _forbid)
+            mp.setattr(
+                MultilingualE5EmbeddingFunction,
+                "_try_load_cached_onnx_session",
+                _forbid,
+            )
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                fresh_client = chromadb.PersistentClient(path=str(kb_dir))
+                col = fresh_client.get_collection(ChromaManager.COLLECTION_V3)
+                direct_ef = MultilingualE5EmbeddingFunction.build_from_config(cfg)
+
+            assert col.configuration["hnsw"]["space"] == "l2"
+            rehydrated = col.configuration["embedding_function"]
+            assert rehydrated.name() == "multilingual_e5_small_v3"
+            assert rehydrated.get_config() == cfg
+            assert direct_ef.get_config() == cfg
+            assert [
+                w
+                for w in caught
+                if issubclass(w.category, DeprecationWarning)
+            ] == []
+
+        # Lazy runtime init runs on first encode after deferred rehydration.
+        vecs = direct_ef(["hello deferred"])
+        assert len(vecs) == 1 and len(vecs[0]) == 384
+        assert direct_ef._initialized is True
+
+        # Strict config validation (E5 + LegacyMiniLM).
+        with pytest.raises(ValueError):
+            MultilingualE5EmbeddingFunction.validate_config("not-a-dict")  # type: ignore[arg-type]
+        for bad_bool in ("false", "true", 0, 1, None):
+            with pytest.raises(ValueError):
+                MultilingualE5EmbeddingFunction.validate_config(
+                    {"force_deterministic": bad_bool}
+                )
+            with pytest.raises(ValueError):
+                MultilingualE5EmbeddingFunction.build_from_config(
+                    {"force_deterministic": bad_bool}
+                )
+        for bad_dim in (True, False, "384", 384.0, None):
+            with pytest.raises(ValueError):
+                MultilingualE5EmbeddingFunction.validate_config({"dimension": bad_dim})
+            with pytest.raises(ValueError):
+                LegacyMiniLMEmbeddingFunction.validate_config({"dimension": bad_dim})
+
+        with pytest.raises(ValueError):
+            cm.local_ef.validate_config_update({"dimension": 384}, {"dimension": 768})
+        cm.local_ef.validate_config_update({"dimension": 384}, {"dimension": 384})
+        with pytest.raises(ValueError):
+            cm.local_ef.validate_config_update("bad", {"dimension": 384})  # type: ignore[arg-type]
+
+        legacy_ef = LegacyMiniLMEmbeddingFunction()
+        assert legacy_ef.is_legacy() is False
+        assert legacy_ef.default_space() == "l2"
+        assert legacy_ef.supported_spaces() == ["l2", "cosine", "ip"]
+        assert legacy_ef.get_config() == {"dimension": 384}
+        assert LegacyMiniLMEmbeddingFunction.build_from_config({"dimension": 384}).get_config() == {
+            "dimension": 384
+        }
+        with pytest.raises(ValueError):
+            legacy_ef.validate_config_update({"dimension": 384}, {"dimension": 768})
+
+    def test_reopen_legacy_v361_collection_without_conflict(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import chromadb
+
+        empty_models = tmp_path / "empty_models"
+        kb_dir = tmp_path / "chroma_v361"
+        monkeypatch.setenv("GOLDPAN_MODELS_DIR", str(empty_models))
+
+        backing_ef = MultilingualE5EmbeddingFunction(
+            models_dir=empty_models, force_deterministic=True
+        )
+
+        class _LegacyV361EF:
+            def name(self) -> str:
+                return "multilingual_e5_small_v3"
+
+            def __call__(self, input: list[str]) -> list[list[float]]:
+                return backing_ef(input)
+
+            def embed_query(self, input: Any) -> Any:
+                return backing_ef.embed_query(input)
+
+        client = chromadb.PersistentClient(path=str(kb_dir))
+        with pytest.warns(DeprecationWarning, match="legacy embedding function"):
+            legacy_col = client.get_or_create_collection(
+                name=ChromaManager.COLLECTION_V3,
+                embedding_function=_LegacyV361EF(),
+            )
+        legacy_col.add(
+            ids=["legacy-doc-1"],
+            documents=["GoldPan v3.6.1 legacy persisted collection record."],
+            metadatas=[{"document_id": "legacy-doc-1", "source": "v361_test"}],
+        )
+
+        with warnings.catch_warnings(record=True) as reopen_warnings:
+            warnings.simplefilter("always")
+            cm = ChromaManager(
+                persist_dir=str(kb_dir),
+                models_dir=empty_models,
+                force_deterministic=True,
+            )
+        assert [
+            w for w in reopen_warnings if issubclass(w.category, DeprecationWarning)
+        ] == []
+        with pytest.warns(DeprecationWarning, match="legacy embedding function"):
+            reopened_cfg = cm.local_collection.configuration
+        assert reopened_cfg["embedding_function"] is None
+        res = cm.local_collection.query(
+            query_texts=["GoldPan v3.6.1 legacy persisted"],
+            n_results=1,
+        )
+        assert res["ids"][0] == ["legacy-doc-1"]
+
+    def test_onnx_embedder_import_stays_bare_wheel_clean(self) -> None:
+        backend_dir = str(Path(__file__).resolve().parents[2] / "backend")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = backend_dir
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, goldpan.kb.onnx_embedder; assert 'chromadb' not in sys.modules",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
