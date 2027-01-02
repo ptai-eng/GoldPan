@@ -181,3 +181,43 @@ class TestTrackBV36DatasetAndProfiles:
         monkeypatch.setenv("GOLDPAN_MODELS_DIR", str(tmp_path / "empty_models"))
         cli = CliRunner().invoke(cli_app, ["bench", "--profile", "real-onnx", "--ci-gate"])
         assert cli.exit_code == 2
+
+    def test_ensure_loaded_retries_after_model_not_pulled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = {"count": 0}
+
+        def _fake_resolve(*_args: Any, **_kwargs: Any):
+            calls["count"] += 1
+            return (None, None, "model_not_pulled")
+
+        monkeypatch.setattr(
+            "goldpan.kb.reranker.model_hub.resolve_verified_model_files",
+            _fake_resolve,
+        )
+        monkeypatch.setattr(
+            "goldpan.kb.reranker.importlib.util.find_spec",
+            lambda name: object() if name == "tokenizers" else None,
+        )
+
+        rr = CrossEncoderReranker(models_dir=tmp_path / "empty", force_disabled=False)
+        assert rr.ensure_loaded() is False
+        assert rr.reranker_backend == "not_installed"
+        assert rr._load_attempted is False
+
+        assert rr.ensure_loaded() is False
+        assert calls["count"] == 2
+
+        def _corrupt_resolve(*_args: Any, **_kwargs: Any):
+            calls["count"] += 1
+            return (None, None, "checksum_mismatch")
+
+        monkeypatch.setattr(
+            "goldpan.kb.reranker.model_hub.resolve_verified_model_files",
+            _corrupt_resolve,
+        )
+        assert rr.ensure_loaded() is False
+        assert rr.reranker_backend == "unavailable"
+        assert rr._load_attempted is True
+        assert rr.ensure_loaded() is False
+        assert calls["count"] == 3

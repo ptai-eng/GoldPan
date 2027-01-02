@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import shutil
@@ -248,11 +249,11 @@ def ingest_document(req: IngestRequest, x_gemini_api_key: str | None = Header(No
                 "risk_score": blocked.risk_score,
                 "signals": blocked.signals,
             },
-        )
+        ) from blocked
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.get("/api/kb/workspaces")
@@ -280,7 +281,7 @@ def delete_document(document_id: str, workspace: str = "default"):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.get("/api/kb/documents")
@@ -296,7 +297,7 @@ def get_documents(workspace: str = "default"):
             "migration_status": mig,
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.post("/api/kb/reindex")
@@ -305,7 +306,7 @@ def reindex_kb(workspace: str = "default"):
     try:
         return chroma_manager.reindex_from_kb_dir(workspace=ws)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.get("/api/kb/audit")
@@ -314,7 +315,7 @@ def audit_kb(workspace: str = "default", all_workspaces: bool = False):
     try:
         return chroma_manager.audit_kb(workspace=ws, all_workspaces=all_workspaces)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.get("/api/doctor")
@@ -322,7 +323,7 @@ def doctor_diagnostics():
     try:
         return collect_doctor_diagnostics(persist_dir=chroma_manager.persist_directory)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.post("/api/kb/search")
@@ -387,7 +388,7 @@ def search_kb(req: SearchRequest, x_gemini_api_key: str | None = Header(None)):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.post("/api/kb/chat")
@@ -486,7 +487,7 @@ def chat_with_kb(req: ChatRequest, x_gemini_api_key: str | None = Header(None)):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.post("/api/extract/url")
@@ -521,15 +522,15 @@ def extract_url(req: UrlRequest, x_gemini_api_key: str | None = Header(None)):
                 "risk_score": blocked.risk_score,
                 "signals": blocked.signals,
             },
-        )
+        ) from blocked
     except Exception as e:
         error_msg = str(e)
         if "429" in error_msg or "RESOURCE_EXHAUSTED" in error_msg:
             raise HTTPException(
                 status_code=429,
                 detail="API miễn phí đã vượt quá hạn mức. Vui lòng nhập API trả phí của bạn vào mục Settings (Cài Đặt) ở giao diện chính để tiếp tục.",
-            )
-        raise HTTPException(status_code=500, detail=error_msg)
+            ) from e
+        raise HTTPException(status_code=500, detail=error_msg) from e
 
 
 @app.post("/api/extract/file")
@@ -602,7 +603,7 @@ def extract_file(
                 "risk_score": blocked.risk_score,
                 "signals": blocked.signals,
             },
-        )
+        ) from blocked
     except HTTPException:
         raise
     except Exception as e:
@@ -611,14 +612,12 @@ def extract_file(
             raise HTTPException(
                 status_code=429,
                 detail="API miễn phí đã vượt quá hạn mức. Vui lòng nhập API trả phí của bạn vào mục Settings (Cài Đặt) ở giao diện chính để tiếp tục.",
-            )
-        raise HTTPException(status_code=500, detail=error_msg)
+            ) from e
+        raise HTTPException(status_code=500, detail=error_msg) from e
     finally:
         if os.path.exists(file_path):
-            try:
+            with contextlib.suppress(OSError):
                 os.remove(file_path)
-            except OSError:
-                pass
 
 
 @app.post("/api/ocr")
@@ -654,13 +653,11 @@ def ocr_endpoint(file: UploadFile = File(...)):
                 "lines_count": p_res.lines_count,
             }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
     finally:
         if os.path.exists(file_path):
-            try:
+            with contextlib.suppress(OSError):
                 os.remove(file_path)
-            except OSError:
-                pass
 
 
 @app.get("/health")
