@@ -98,6 +98,10 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
 
+      - name: Ruff lint check (pyproject.toml baseline)
+        if: matrix.os == 'ubuntu-latest'
+        run: uvx ruff==0.17.4 check backend/
+
       - name: Build sdist and wheel & validate with twine
         shell: bash
         run: |

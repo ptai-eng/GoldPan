@@ -126,7 +126,7 @@ class GeminiMultimodalConverter(DocumentConverter):
                     title=os.path.basename(source_str),
                     text_content=content,
                 )
-            raise ValueError(f"Gemini multimodal processing failed: {e!s}")
+            raise ValueError(f"Gemini multimodal processing failed: {e!s}") from e
 
 
 class MarkItDownExtractor:
@@ -168,7 +168,7 @@ class MarkItDownExtractor:
 
             # Check if this PDF is a scanned document needing Offline OCR
             if self.enable_ocr:
-                is_scanned, scanned_indices, total_pages = is_scanned_pdf(source)
+                is_scanned, _scanned_indices, _total_pages = is_scanned_pdf(source)
                 if is_scanned:
                     ocr_res = self.ocr_engine.extract_from_pdf(
                         source, progress_callback=self.progress_callback

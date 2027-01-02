@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "goldpan-ai"
-version = "3.6.1"
+version = "3.6.2"
 description = "Privacy-First Multimodal Data Refinery, Repo Context Firewall, Offline Vietnamese OCR, Multilingual E5 ONNX + SQLite FTS5 RAG & MCP Server"
 readme = "README.md"
 license = "MIT"
@@ -60,3 +60,20 @@ include = ["goldpan*"]
 
 [tool.setuptools.package-data]
 "goldpan.bench" = ["datasets/*.json"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+    "E4",
+    "E7",
+    "E9",
+    "F",
+    "I",
+    "B904",
+    "SIM105",
+    "RUF022",
+    "RUF059",
+    "RUF100",
+]

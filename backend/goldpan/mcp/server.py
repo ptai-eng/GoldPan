@@ -945,8 +945,8 @@ def main(argv: list[str] | None = None) -> None:
 
 
 __all__ = [
-    "GoldPanMCPServer",
     "PROTOCOL_VERSION",
     "SUPPORTED_PROTOCOL_VERSIONS",
+    "GoldPanMCPServer",
     "main",
 ]

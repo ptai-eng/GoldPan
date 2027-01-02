@@ -7,8 +7,8 @@ BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-from goldpan import __version__
-from main import app
+from goldpan import __version__  # noqa: E402
+from main import app  # noqa: E402
 
 SAMPLES_DIR = os.path.join(os.path.dirname(__file__), "samples")
 client = TestClient(app)
