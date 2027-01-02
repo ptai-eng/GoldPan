@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..core.paths import DIST_NAME
+from ..core.paths import DIST_NAME, MCP_SERVER_NAME
 
 SUPPORTED_CLIENTS: tuple[str, ...] = (
     "claude-desktop",
@@ -270,7 +270,7 @@ def install_mcp_client(
     url: str | None = None,
     allowed_roots: list[str] | None = None,
     roots_mode: str | None = None,
-    name: str = DIST_NAME,
+    name: str = MCP_SERVER_NAME,
     config_path: str | Path | None = None,
     dry_run: bool = False,
     cwd: Path | None = None,
@@ -331,7 +331,7 @@ def uninstall_mcp_client(
     client: str,
     *,
     scope: str = "user",
-    name: str = DIST_NAME,
+    name: str = MCP_SERVER_NAME,
     config_path: str | Path | None = None,
     dry_run: bool = False,
     cwd: Path | None = None,

@@ -28,7 +28,7 @@ inputs:
   package:
     description: Python distribution specifier installed via uvx (override with local path for CI smoke tests)
     required: false
-    default: "goldpan"
+    default: "goldpan-ai"
 
 outputs:
   sarif-file:

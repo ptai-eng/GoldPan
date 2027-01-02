@@ -71,12 +71,12 @@ A projection-profile deskew pass (`-5°` to `+5°`) then straightens tilted phon
 
 | Tier | Target Hardware | Package / Extra | ONNX Provider & Config | Verification Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1 (Default)** | Any x86_64 / ARM64 CPU | `pip install "goldpan[kb]"` | `CPUExecutionProvider` (`INT8`, `batch_size=32`) | **CI-Verified** (`ubuntu-latest`, `windows-latest`, `macos-latest`) |
-| **Tier 2 (Windows GPU)** | **AMD Radeon RX 6600 (RDNA 2)**, **RX 5000 (RDNA 1)**, RX 7000, Intel Arc, NVIDIA DX12 | `pip uninstall -y onnxruntime && pip install "goldpan[directml]"` | `DmlExecutionProvider` (`FP32`, bounded `batch_size=12` + warmup fallback) | **Hardware-Verified** on Windows + AMD RX 6600 (8GB VRAM) |
-| **Tier 2 (Apple & Intel)** | **Apple Silicon (M1/M2/M3/M4)** & **Intel Core Ultra / Xeon** | `goldpan[kb]` (CoreML EP built into `onnxruntime>=1.19`) / `goldpan[openvino]` | `CoreMLExecutionProvider` (`FP16`) / `OpenVINOExecutionProvider` (`FP16`, `batch_size=16`) | **CI-Verified** (`macos-latest` ARM64 & Provider Selection Suite) |
-| **Tier 3 (NVIDIA CUDA)** | NVIDIA CUDA Data Center / Workstation GPUs | `pip install "goldpan[cuda]"` | `CUDAExecutionProvider` (`FP16`, `batch_size=32`) with automatic CPU fallback | **Supported** |
+| **Tier 1 (Default)** | Any x86_64 / ARM64 CPU | `pip install "goldpan-ai[kb]"` | `CPUExecutionProvider` (`INT8`, `batch_size=32`) | **CI-Verified** (`ubuntu-latest`, `windows-latest`, `macos-latest`) |
+| **Tier 2 (Windows GPU)** | **AMD Radeon RX 6600 (RDNA 2)**, **RX 5000 (RDNA 1)**, RX 7000, Intel Arc, NVIDIA DX12 | `pip uninstall -y onnxruntime && pip install "goldpan-ai[directml]"` | `DmlExecutionProvider` (`FP32`, bounded `batch_size=12` + warmup fallback) | **Hardware-Verified** on Windows + AMD RX 6600 (8GB VRAM) |
+| **Tier 2 (Apple & Intel)** | **Apple Silicon (M1/M2/M3/M4)** & **Intel Core Ultra / Xeon** | `goldpan-ai[kb]` (CoreML EP built into `onnxruntime>=1.19`) / `goldpan-ai[openvino]` | `CoreMLExecutionProvider` (`FP16`) / `OpenVINOExecutionProvider` (`FP16`, `batch_size=16`) | **CI-Verified** (`macos-latest` ARM64 & Provider Selection Suite) |
+| **Tier 3 (NVIDIA CUDA)** | NVIDIA CUDA Data Center / Workstation GPUs | `pip install "goldpan-ai[cuda]"` | `CUDAExecutionProvider` (`FP16`, `batch_size=32`) with automatic CPU fallback | **Supported** |
 
-> **DirectML package-collision note:** `chromadb` and `onnxruntime` are in the optional `goldpan[kb]` extra (note that `markitdown[docx]` currently pulls `onnxruntime` transitively via `magika`). On Windows, installing both `onnxruntime` and `onnxruntime-directml` causes provider conflicts; run `pip uninstall -y onnxruntime && pip install "goldpan[directml]"`. `goldpan doctor` detects this collision automatically.
+> **DirectML package-collision note:** `chromadb` and `onnxruntime` are in the optional `goldpan-ai[kb]` extra (note that `markitdown[docx]` currently pulls `onnxruntime` transitively via `magika`). On Windows, installing both `onnxruntime` and `onnxruntime-directml` causes provider conflicts; run `pip uninstall -y onnxruntime && pip install "goldpan-ai[directml]"`. `goldpan doctor` detects this collision automatically.
 
 ## Benchmarks
 
@@ -134,7 +134,7 @@ Run `goldpan bench --profile ci-deterministic --ci-gate` for the fast `<10s` off
 pip install -e .
 # pip install -e ".[all]"
 # Or run via uvx without creating a project venv:
-# uvx --from "goldpan[kb]" goldpan-mcp
+# uvx --from "goldpan-ai[kb]" goldpan-mcp
 
 # 1. Diagnose hardware execution provider, ORT package conflicts, warmup latency, OCR & FTS5
 goldpan doctor
@@ -323,7 +323,7 @@ npm run dev
 - `v3.5.0`: Streamable HTTP Transport, Async Tasks & Ecosystem Distribution. Added standalone stateless Streamable HTTP transport (`backend/goldpan/mcp/http_transport.py`, `POST /mcp` JSON + request-scoped SSE, `GET`/`DELETE` `405`, strict `Host`/`Origin`/Bearer/`16 MiB` security middleware, `stateless_http=True` isolation), durable multi-process SQLite WAL async tasks (`backend/goldpan/mcp/tasks.py` with `instance_id` + `5s` heartbeat + `30s` stale recovery + `owner_scope` + dual contract `async_mode`/`goldpan_task_status`/`goldpan_task_cancel` and MCP `2025-11-25` `tasks/*`), bulk `goldpan_kb_ingest_dir` (14 MCP tools total, `NO_TEXT_LAYER` skip for blank scanned PDFs), lean core packaging (`[kb]`, `[http]`, `[all]` OS-portable, platform markers, `package-data`, unified `backend/goldpan/core/paths.py`, `kb/ids.py`, ORT conflict check in `doctor`), intra-process `_kb_lock`/`_onnx_lock`/`_ocr_lock` concurrency hardening, `goldpan mcp install|uninstall` auto-installer for 6 clients (with Typer `ParameterSource` fix), `.pre-commit-hooks.yaml`, Composite `action.yml`, manual `publish.yml`, and 3-OS packaging smoke CI (`75/75` pytest, `17/17` `run_tests.py`, bare-wheel `uvx` & `[http]` smoke passing).
 - `v3.6.0` (current): Real Offline Semantic Engine & Multi-Workspace Knowledge Base. Added SHA-256-pinned ONNX Model Hub (`backend/goldpan/kb/model_hub.py`, `goldpan models pull|list|verify|remove`, `goldpan_models_status` tool #15, fail-closed DNS/IP redirect validation, `tokenizers>=0.20.0` / `1.0.x` compiled API support), opt-in Stage-2 Cross-Encoder Reranker (`backend/goldpan/kb/reranker.py`, `mmarco-mMiniLMv2-L12-H384-v1` INT8 Apache-2.0 default + `bge-reranker-v2-m3` catalog option), multi-workspace isolation (`workspaces.py`, `goldpan_fts.db` `WAL` `user_version=2`, `kb_sync_manifest`, 7 MCP Resource Templates, `GET /api/kb/workspaces`, incremental hash-diff `goldpan_kb_ingest_dir` with 5 prune guards, physical delete containment), diacritic-aware stopwords, Windows `PeekNamedPipe` stdio deadlock fix (`protocol.py`), and dual-profile `track_b_v3_6.json` (`44` queries, `4` domains, `real-onnx`: `97.7%` Recall@3, `16/16 = 100.0%` EN↔VI Rank@1, `MRR@5 = 0.9659`, legacy EN↔VI `4/4`; `ci-deterministic`: `3.25s`; `145/145` pytest, `17/17` `run_tests.py`, bare-wheel `uvx` smoke passing).
 
-Ideas under consideration for `v4.0`: optional local Whisper ONNX audio transcription (`goldpan[asr]`), entity-linked GraphRAG over statutory cross-references, and Docker Compose deployment profiles.
+Ideas under consideration for `v4.0`: optional local Whisper ONNX audio transcription (`goldpan-ai[asr]`), entity-linked GraphRAG over statutory cross-references, and Docker Compose deployment profiles.
 
 ## License
 
