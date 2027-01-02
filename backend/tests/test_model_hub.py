@@ -125,6 +125,9 @@ class TestSSRFAndRedirectHardening:
         assert sess.verify is True
         assert sess.trust_env is False
         assert sess.headers["Accept-Encoding"] == "identity"
+        from goldpan import __version__
+
+        assert sess.headers["User-Agent"] == f"GoldPan-ModelHub/{__version__}"
 
     def test_redirects_relative_and_max_hops(
         self, monkeypatch: pytest.MonkeyPatch

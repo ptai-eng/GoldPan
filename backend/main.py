@@ -4,6 +4,7 @@ import re
 import shutil
 import sys
 import uuid
+from typing import Annotated
 
 # Fix path to allow importing from backend/goldpan
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -535,7 +536,7 @@ def extract_url(req: UrlRequest, x_gemini_api_key: str | None = Header(None)):
 
 @app.post("/api/extract/file")
 def extract_file(
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     enable_ocr: bool = Form(True),
     x_gemini_api_key: str | None = Header(None),
     x_firewall_mode: str | None = Header("sanitize"),
@@ -621,7 +622,7 @@ def extract_file(
 
 
 @app.post("/api/ocr")
-def ocr_endpoint(file: UploadFile = File(...)):
+def ocr_endpoint(file: Annotated[UploadFile, File()]):
     raw_filename = os.path.basename(file.filename or "scan.bin")
     safe_basename = re.sub(r'[\\/*?:"<>|\x00]', "_", raw_filename) or "scan.bin"
     unique_prefix = uuid.uuid4().hex[:8]
