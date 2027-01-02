@@ -206,7 +206,7 @@ class VietnameseOfflineOCR:
         check_cancelled = getattr(progress_callback, "check_cancelled", None)
         if callable(check_cancelled):
             check_cancelled()
-        scanned_flag, scanned_indices, total_pages = is_scanned_pdf(file_path)
+        scanned_flag, _scanned_indices, total_pages = is_scanned_pdf(file_path)
 
         if callable(check_cancelled):
             page_images = render_all_pdf_pages(

@@ -385,24 +385,60 @@ class MultilingualE5EmbeddingFunction:
         *,
         models_dir: str | Path | None = None,
         force_deterministic: bool = False,
+        _defer_init: bool = False,
     ) -> None:
-        self.provider_selection = select_onnx_providers(device_override=device_override)
-        self.batch_size = self.provider_selection.batch_size
-        self.models_dir = resolve_default_models_dir(models_dir)
+        self._device_override = device_override
+        self._raw_models_dir = models_dir
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.force_deterministic = bool(force_deterministic)
         self._ort_session: Any = None
         self._tokenizer: Any = None
         self._onnx_lock = threading.Lock()
+        self._initialized = False
         self.embedding_backend: str = "deterministic_fallback"
         self.loaded_variant: str | None = None
         self.loaded_model_path: str | None = None
-        self.backend_status_reason: str = "model_not_pulled"
+        self.backend_status_reason: str = (
+            "deferred_init" if _defer_init else "model_not_pulled"
+        )
+        if _defer_init:
+            self.provider_selection = ProviderSelection(
+                tier="deferred",
+                active_provider="CPUExecutionProvider",
+                provider_chain=["CPUExecutionProvider"],
+                available_providers=["CPUExecutionProvider"],
+                precision="INT8",
+                batch_size=32,
+                fallback_triggered=False,
+                fallback_reason="deferred_init",
+                warmup_ms=0.0,
+            )
+            self.batch_size = self.provider_selection.batch_size
+            self.models_dir: Path | None = None
+        else:
+            self._initialize_runtime()
+
+    def _initialize_runtime(self) -> None:
+        self.provider_selection = select_onnx_providers(
+            device_override=self._device_override
+        )
+        self.batch_size = self.provider_selection.batch_size
+        self.models_dir = resolve_default_models_dir(self._raw_models_dir)
         self._try_load_cached_onnx_session()
+        self._initialized = True
 
     @staticmethod
     def name() -> str:
         return "multilingual_e5_small_v3"
+
+    def is_legacy(self) -> bool:
+        return False
+
+    def default_space(self) -> str:
+        return "l2"
+
+    def supported_spaces(self) -> list[str]:
+        return ["l2", "cosine", "ip"]
 
     def get_config(self) -> dict[str, Any]:
         return {
@@ -413,7 +449,59 @@ class MultilingualE5EmbeddingFunction:
             "batch_size": self.batch_size,
             "embedding_backend": self.embedding_backend,
             "loaded_variant": self.loaded_variant,
+            "force_deterministic": self.force_deterministic,
         }
+
+    @staticmethod
+    def validate_config(config: dict[str, Any]) -> None:
+        if not isinstance(config, dict):
+            raise ValueError("Embedding function config must be a dict.")
+        if (
+            "force_deterministic" in config
+            and type(config["force_deterministic"]) is not bool
+        ):
+            raise ValueError("force_deterministic must be a bool.")
+        if "dimension" in config and type(config["dimension"]) is not int:
+            raise ValueError("dimension must be an int (not bool).")
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> "MultilingualE5EmbeddingFunction":
+        MultilingualE5EmbeddingFunction.validate_config(config)
+        ef = MultilingualE5EmbeddingFunction(
+            force_deterministic=config.get("force_deterministic", False),
+            _defer_init=True,
+        )
+        active_provider = config.get("active_provider")
+        if isinstance(active_provider, str) and active_provider:
+            ef.provider_selection.active_provider = active_provider
+        precision = config.get("precision")
+        if isinstance(precision, str) and precision:
+            ef.provider_selection.precision = precision
+        batch_size = config.get("batch_size")
+        if type(batch_size) is int and batch_size > 0:
+            ef.batch_size = batch_size
+            ef.provider_selection.batch_size = batch_size
+        embedding_backend = config.get("embedding_backend")
+        if isinstance(embedding_backend, str) and embedding_backend:
+            ef.embedding_backend = embedding_backend
+        loaded_variant = config.get("loaded_variant")
+        if loaded_variant is None or isinstance(loaded_variant, str):
+            ef.loaded_variant = loaded_variant
+        return ef
+
+    def validate_config_update(
+        self, old_config: dict[str, Any], new_config: dict[str, Any]
+    ) -> None:
+        self.validate_config(old_config)
+        self.validate_config(new_config)
+        if (
+            "dimension" in old_config
+            and "dimension" in new_config
+            and old_config["dimension"] != new_config["dimension"]
+        ):
+            raise ValueError(
+                f"Cannot change embedding dimension from {old_config['dimension']} to {new_config['dimension']}."
+            )
 
     def _set_fallback_state(self, reason: str, *, triggered: bool = True) -> None:
         self._ort_session = None
@@ -550,6 +638,10 @@ class MultilingualE5EmbeddingFunction:
     def _encode_batch(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        if not self._initialized:
+            with self._onnx_lock:
+                if not self._initialized:
+                    self._initialize_runtime()
 
         results: list[list[float]] = []
         for start in range(0, len(texts), self.batch_size):
@@ -683,6 +775,44 @@ class LegacyMiniLMEmbeddingFunction:
     def name() -> str:
         return "legacy_minilm_l6_v2"
 
+    def is_legacy(self) -> bool:
+        return False
+
+    def default_space(self) -> str:
+        return "l2"
+
+    def supported_spaces(self) -> list[str]:
+        return ["l2", "cosine", "ip"]
+
+    def get_config(self) -> dict[str, Any]:
+        return {"dimension": self.DIMENSION}
+
+    @staticmethod
+    def validate_config(config: dict[str, Any]) -> None:
+        if not isinstance(config, dict):
+            raise ValueError("Embedding function config must be a dict.")
+        if "dimension" in config and type(config["dimension"]) is not int:
+            raise ValueError("dimension must be an int (not bool).")
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> "LegacyMiniLMEmbeddingFunction":
+        LegacyMiniLMEmbeddingFunction.validate_config(config)
+        return LegacyMiniLMEmbeddingFunction()
+
+    def validate_config_update(
+        self, old_config: dict[str, Any], new_config: dict[str, Any]
+    ) -> None:
+        self.validate_config(old_config)
+        self.validate_config(new_config)
+        if (
+            "dimension" in old_config
+            and "dimension" in new_config
+            and old_config["dimension"] != new_config["dimension"]
+        ):
+            raise ValueError(
+                f"Cannot change embedding dimension from {old_config['dimension']} to {new_config['dimension']}."
+            )
+
     def __call__(self, input: list[str]) -> list[list[float]]:
         return [self._encode_one(t) for t in input]
 
@@ -707,6 +837,16 @@ class LegacyMiniLMEmbeddingFunction:
             vec[0] = 1.0
             norm = 1.0
         return (vec / norm).astype(np.float32).tolist()
+
+
+def register_chroma_embedding_functions() -> None:
+    """Lazily register GoldPan embedding functions with ChromaDB if installed."""
+    try:
+        from chromadb.utils.embedding_functions import register_embedding_function
+    except ImportError:
+        return
+    register_embedding_function(MultilingualE5EmbeddingFunction)
+    register_embedding_function(LegacyMiniLMEmbeddingFunction)
 
 
 def resolve_default_chroma_dir(persist_dir: str | Path | None = None) -> Path:
@@ -816,6 +956,7 @@ def collect_doctor_diagnostics(
         try:
             import chromadb
 
+            register_chroma_embedding_functions()
             client = chromadb.PersistentClient(path=str(resolved_dir))
             cols = client.list_collections()
             for col in cols:

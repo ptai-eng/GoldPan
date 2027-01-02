@@ -2,8 +2,9 @@ import concurrent.futures
 import logging
 import re
 
-from ..core.paths import require_extra
 from goldpan.core.schemas import FilteredContent, RawContent
+
+from ..core.paths import require_extra
 
 logger = logging.getLogger(__name__)
 

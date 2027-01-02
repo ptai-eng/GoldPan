@@ -7,9 +7,9 @@ never eagerly pulls in ``server.py`` or ``ChromaManager``.
 from typing import Any
 
 __all__ = [
-    "GoldPanMCPServer",
     "PROTOCOL_VERSION",
     "SUPPORTED_PROTOCOL_VERSIONS",
+    "GoldPanMCPServer",
     "main",
 ]
 

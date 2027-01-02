@@ -185,7 +185,7 @@ class HybridWebExtractor:
             doc_info = DocumentInfo(source_url=url, title=f"YouTube Video - {video_id}")
             return RawContent(text=text, doc_info=doc_info, original_format="youtube")
         except Exception as e:
-            raise ValueError(f"Could not extract YouTube transcript: {e!s}")
+            raise ValueError(f"Could not extract YouTube transcript: {e!s}") from e
 
     def extract(self, url: str) -> RawContent:
         url = self._validate_url(url)

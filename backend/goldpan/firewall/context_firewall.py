@@ -1,5 +1,6 @@
 """Multi-Layer Agent Context Firewall (HTML/CSS DOM, PDF/DOCX Stealth, Unicode Tags, Delimiters, Spotlighting)."""
 
+import contextlib
 import html
 import re
 import secrets
@@ -325,14 +326,10 @@ class AgentContextFirewall:
                         try:
                             txt = textpage.get_text_range() or ""
                         finally:
-                            try:
+                            with contextlib.suppress(Exception):
                                 textpage.close()
-                            except Exception:
-                                pass
-                            try:
+                            with contextlib.suppress(Exception):
                                 page.close()
-                            except Exception:
-                                pass
                         pages_text.append(txt.strip())
             except Exception:
                 return [], FirewallReport(mode=self.mode), 0
