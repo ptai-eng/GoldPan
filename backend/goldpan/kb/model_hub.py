@@ -1174,10 +1174,11 @@ def resolve_verified_model_files(
             if any(paths_map[art.filename].stat().st_size != art.expected_bytes for art in artifacts):
                 saw_corrupt = "size_mismatch"
                 continue
-            if verify_sha256 and any(
+            if any(
                 compute_sha256(paths_map[art.filename]) != art.sha256
                 for art in artifacts
             ):
+                # Legacy flat caches have no manifest.json; always verify SHA-256 (fail-closed).
                 saw_corrupt = "checksum_mismatch"
                 continue
             return (variant, paths_map, "ok")

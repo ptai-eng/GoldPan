@@ -134,6 +134,8 @@ class CrossEncoderReranker:
                 verify_sha256=True,
             )
             if variant is None or files_map is None:
+                # Keep missing-weight state retryable so weights pulled after startup take effect.
+                self._load_attempted = reason != "model_not_pulled"
                 self.reranker_backend = (
                     "not_installed" if reason == "model_not_pulled" else "unavailable"
                 )

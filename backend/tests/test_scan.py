@@ -1,5 +1,6 @@
 """Unit tests for GoldPan Repo Context Firewall (T1-T6): Code profile, Line tracking, Emoji ZWJ, RepoWalker, CodeScanner, and SARIF serializers."""
 
+import contextlib
 import json
 import os
 import tempfile
@@ -238,10 +239,8 @@ def test_mcp_scan_repo_tool():
         comp_data = json.loads(res_comp["content"][0]["text"])
         assert "export_file" in comp_data
         assert os.path.exists(comp_data["export_file"])
-        try:
+        with contextlib.suppress(OSError):
             os.remove(comp_data["export_file"])
-        except OSError:
-            pass
 
 
 def test_track_c_bench_runner():

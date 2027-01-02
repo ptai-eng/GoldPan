@@ -25,19 +25,19 @@ BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-import main as backend_main
-from goldpan.cli import app as cli_app
-from goldpan.core.schemas import FirewallReport
-from goldpan.extractors.web_extractor import HybridWebExtractor
-from goldpan.firewall.context_firewall import spotlight_untrusted_content
-from goldpan.kb.chroma_manager import ChromaManager
-from goldpan.kb.onnx_embedder import (
+import main as backend_main  # noqa: E402
+from goldpan.cli import app as cli_app  # noqa: E402
+from goldpan.core.schemas import FirewallReport  # noqa: E402
+from goldpan.extractors.web_extractor import HybridWebExtractor  # noqa: E402
+from goldpan.firewall.context_firewall import spotlight_untrusted_content  # noqa: E402
+from goldpan.kb.chroma_manager import ChromaManager  # noqa: E402
+from goldpan.kb.onnx_embedder import (  # noqa: E402
     collect_doctor_diagnostics,
     resolve_default_chroma_dir,
 )
-from goldpan.mcp_server import GoldPanMCPServer
-from goldpan.ocr.engine import VietnameseOfflineOCR
-from goldpan.scan.scanner import CodeScanner
+from goldpan.mcp_server import GoldPanMCPServer  # noqa: E402
+from goldpan.ocr.engine import VietnameseOfflineOCR  # noqa: E402
+from goldpan.scan.scanner import CodeScanner  # noqa: E402
 
 
 def test_mcp_stdio_zero_stdout_pollution(tmp_path: Path) -> None:

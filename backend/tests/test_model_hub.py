@@ -444,3 +444,52 @@ class TestModelsStatusVerifyCLIAndDoctor:
         assert target_file.read_bytes() == b"keep-target"
         assert other_file.read_bytes() == b"keep-other"
         assert manifest_path.read_bytes() == manifest_before
+
+    def test_legacy_cache_rejects_tampered_same_size_file_when_verify_false(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dataclasses import replace
+
+        model_id = model_hub.DEFAULT_EMBEDDER_MODEL_ID
+        orig_spec = model_hub.MODEL_CATALOG[model_id]
+        orig_var = orig_spec.variants["int8"]
+        good_bytes = b"valid-onnx-bytes"
+        bad_bytes = b"tampr-onnx-bytes"
+        assert len(good_bytes) == len(bad_bytes)
+
+        fake_art = replace(
+            orig_var.files[0],
+            filename="model_int8.onnx",
+            sha256=hashlib.sha256(good_bytes).hexdigest(),
+            expected_bytes=len(good_bytes),
+        )
+        fake_var = replace(orig_var, files=(fake_art,), arch_files=None)
+        fake_spec = replace(orig_spec, variants={"int8": fake_var})
+        monkeypatch.setitem(model_hub.MODEL_CATALOG, model_id, fake_spec)
+
+        legacy_dir = tmp_path / "legacy_flat"
+        legacy_dir.mkdir()
+        (legacy_dir / "model_int8.onnx").write_bytes(bad_bytes)
+
+        variant, files_map, reason = model_hub.resolve_verified_model_files(
+            model_id,
+            ("int8",),
+            models_dir=tmp_path / "empty_managed",
+            legacy_cache_dir=legacy_dir,
+            verify_sha256=False,
+        )
+        assert variant is None
+        assert files_map is None
+        assert reason == "checksum_mismatch"
+
+        (legacy_dir / "model_int8.onnx").write_bytes(good_bytes)
+        variant, files_map, reason = model_hub.resolve_verified_model_files(
+            model_id,
+            ("int8",),
+            models_dir=tmp_path / "empty_managed",
+            legacy_cache_dir=legacy_dir,
+            verify_sha256=False,
+        )
+        assert variant == "int8"
+        assert files_map is not None
+        assert reason == "ok"
