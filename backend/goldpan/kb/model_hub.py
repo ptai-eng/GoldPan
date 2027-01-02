@@ -26,6 +26,7 @@ from typing import Any
 
 import requests
 
+from .. import __version__
 from ..core.paths import is_legacy_model_cache_env, resolve_default_models_dir
 
 logger = logging.getLogger(__name__)
@@ -465,7 +466,7 @@ def _build_http_session() -> requests.Session:
     session.headers.update(
         {
             "Accept-Encoding": "identity",
-            "User-Agent": "GoldPan-ModelHub/3.6.0",
+            "User-Agent": f"GoldPan-ModelHub/{__version__}",
         }
     )
     return session

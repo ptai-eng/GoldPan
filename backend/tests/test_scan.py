@@ -70,7 +70,7 @@ def test_emoji_zwj_whitelist_and_stray_zero_width():
 
     # 2. Malicious stray zero-width chars between ASCII letters
     malicious_text = "ad\u200bmin_\u200cpass\u200dcode"
-    clean_mal, rep_mal = fw.process_text(malicious_text)
+    _clean_mal, rep_mal = fw.process_text(malicious_text)
     assert rep_mal.is_suspicious
     assert "unicode_bidi_zero_width" in rep_mal.signals
     findings = fw.scan_text_findings(malicious_text, "auth.py")
